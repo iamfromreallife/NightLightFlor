@@ -9,7 +9,7 @@ inline constexpr bool videoMayBePlaying(bool playing,ReportedMediaKind kind) {
 inline constexpr bool confirmedForegroundMedia(bool playing,std::uint64_t sampled,std::uint64_t now) {
     return playing && sampled!=0 && now>=sampled && now-sampled<=8000;
 }
-inline constexpr bool mediaExemptsDisplay(bool globalVideo,bool foregroundMedia,bool foregroundDisplay) {
-    return globalVideo || (foregroundMedia && foregroundDisplay);
+inline constexpr bool mediaExemptsDisplay(bool globalVideo,bool foregroundMedia,bool foregroundDisplay,bool visibleMedia=false) {
+    return globalVideo || visibleMedia || (foregroundMedia && foregroundDisplay);
 }
 }

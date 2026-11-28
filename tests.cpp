@@ -243,7 +243,8 @@ int main() {
                   !videoMayBePlaying(true,ReportedMediaKind::Music) &&
                   !videoMayBePlaying(true,ReportedMediaKind::Image),"Only playing video or unknown media globally inhibits dimming");
             check(mediaExemptsDisplay(true,false,false) && mediaExemptsDisplay(false,true,true) &&
-                  !mediaExemptsDisplay(false,true,false) && !mediaExemptsDisplay(false,false,true),
+                  !mediaExemptsDisplay(false,true,false) && !mediaExemptsDisplay(false,false,true) &&
+                  mediaExemptsDisplay(false,false,false,true),
                   "Video protection is global; foreground audio remains per display");
         }
         {

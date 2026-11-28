@@ -554,6 +554,11 @@ public:
         windows_.clear(); foreground_=nullptr;
     }
     bool empty() const { return windows_.empty(); }
+    std::vector<std::wstring> shadedDisplays() const {
+        std::vector<std::wstring> result;
+        for(const auto& entry:windows_)result.push_back(entry.first);
+        return result;
+    }
     void cursorMask(bool wanted) {cursorWanted_=wanted;updateCursor();}
     void fadeOutAll() {
         cursorMask(false);
@@ -2578,13 +2583,14 @@ private:
         if(foreground)GetWindowThreadProcessId(foreground,&foregroundPid);
         if(!lastMediaRequest_ || lastMediaWindow_!=foreground || lastMediaPid_!=foregroundPid ||
             now-lastMediaRequest_>=2000) {
-            foregroundMedia_.request(foreground,foregroundPid);
+            foregroundMedia_.request(foreground,foregroundPid,dimOverlays_.shadedDisplays());
             lastMediaWindow_=foreground;lastMediaPid_=foregroundPid;lastMediaRequest_=now;
         }
         const auto media=foregroundMedia_.result();
         const bool globalVideo=nightlight::confirmedForegroundMedia(media.videoPlaying,media.sampled,now);
         const bool foregroundPlaying=media.window==foreground && media.pid==foregroundPid &&
             nightlight::confirmedForegroundMedia(media.playing,media.sampled,now);
+        const bool mediaFresh=nightlight::confirmedForegroundMedia(true,media.sampled,now);
         const auto initial=std::max(dimResetAt_,inputKnown?inputAt:now);
         for(const auto& entry:dimDisplays_) {
             const auto& mon=entry.monitor;
@@ -2592,9 +2598,12 @@ private:
             auto it=lastDisplayActivity_.try_emplace(entry.profileKey,initial).first;
             // IMPORTANT: a parked cursor is not activity. Actual session
             // input, attributed above, is the only input that renews this
-            // clock. Fresh video playback protects all selected displays;
-            // audible foreground media retains its original per-display scope.
-            const bool playing=nightlight::mediaExemptsDisplay(globalVideo,foregroundPlaying,mon.device==foregroundDevice);
+            // clock. Keep existing global video behavior; native playback and
+            // visible music also protect the display independently of focus.
+            const bool visibleMedia=mediaFresh &&
+                std::find(media.mediaDisplays.begin(),media.mediaDisplays.end(),mon.device)!=media.mediaDisplays.end();
+            const bool playing=nightlight::mediaExemptsDisplay(globalVideo,foregroundPlaying,
+                mon.device==foregroundDevice,visibleMedia);
             if(playing) it->second=now;
             if(playing || !nightlight::displayIdleLongEnough(now,it->second,pref.dimSeconds))
                 dimOverlays_.remove(mon.device);
