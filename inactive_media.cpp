@@ -10,6 +10,8 @@
 #include <propvarutil.h>
 #include <algorithm>
 #include <cwctype>
+#include <cwchar>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -213,12 +215,30 @@ class VideoDecoder {
 public:
     ~VideoDecoder(){reset();}
     void reset(){if(query_)PdhCloseQuery(query_);query_=nullptr;counter_=nullptr;retry_=0;}
+    bool addCounter() {
+        PDH_HCOUNTER english=nullptr;
+        if(PdhAddEnglishCounterW(query_,L"\\GPU Engine(*)\\Utilization Percentage",0,&english)!=ERROR_SUCCESS)
+            return false;
+        DWORD bytes=0;
+        PdhGetCounterInfoW(english,FALSE,&bytes,nullptr);
+        if(!bytes || bytes>1024*1024){PdhRemoveCounter(english);return false;}
+        std::vector<std::uint64_t> buffer((bytes+sizeof(std::uint64_t)-1)/sizeof(std::uint64_t));
+        auto* info=reinterpret_cast<PDH_COUNTER_INFO_W*>(buffer.data());
+        if(PdhGetCounterInfoW(english,FALSE,&bytes,info)!=ERROR_SUCCESS || !info->szFullPath) {
+            PdhRemoveCounter(english);return false;
+        }
+        // Keep the wildcard for dynamic GPU process instances; use the
+        // localized path with PdhAddCounter for wildcard array collection.
+        const std::wstring path(info->szFullPath);
+        PdhRemoveCounter(english);
+        return PdhAddCounterW(query_,path.c_str(),0,&counter_)==ERROR_SUCCESS;
+    }
     std::set<DWORD> sample(ULONGLONG now) {
         std::set<DWORD> pids;
         if(!query_) {
             if(now<retry_)return pids;
             if(PdhOpenQueryW(nullptr,0,&query_)!=ERROR_SUCCESS ||
-               PdhAddEnglishCounterW(query_,L"\\GPU Engine(*)\\Utilization Percentage",0,&counter_)!=ERROR_SUCCESS ||
+               !addCounter() ||
                PdhCollectQueryData(query_)!=ERROR_SUCCESS) {
                 reset();retry_=now+30000;return pids;
             }
