@@ -1213,6 +1213,7 @@ private:
     UINT taskbarCreated_ = 0;
     NOTIFYICONDATAW notify_ = {};
     bool trayTooltipApplied_=false;
+    bool trayTooltipSuppressed_=false;
     std::wstring appliedTrayTooltip_;
     HICON trayIcon_=nullptr;
     int trayIconResource_=0, trayIconWidth_=0, trayIconHeight_=0;
@@ -3251,13 +3252,27 @@ private:
         }
         return nightlight::displayTrayTooltip(values,{tr(L"Color temperature",L"Temperatura de cor"),tr(L"Brightness",L"Brilho"),tr(L"Contrast",L"Contraste")});
     }
+    // Blank the text as well as removing NIF_SHOWTIP: some Windows 11
+    // Explorer builds display the legacy text even without NIF_SHOWTIP.
+    UINT trayTooltipFlags() const {
+        return NIF_TIP | (trayTooltipSuppressed_?0u:NIF_SHOWTIP);
+    }
+    std::wstring effectiveTrayTooltipText() {
+        return trayTooltipSuppressed_?std::wstring{}:trayTooltipText();
+    }
+    void setTrayTooltipSuppressed(bool suppressed) {
+        if(trayTooltipSuppressed_==suppressed)return;
+        trayTooltipSuppressed_=suppressed;
+        trayTooltipApplied_=false;
+        updateTrayTooltip();
+    }
     void updateTrayTooltip() {
         if(!trayReady_)return;
-        const auto text=trayTooltipText();
+        const auto text=effectiveTrayTooltipText();
         if(trayTooltipApplied_ && text==appliedTrayTooltip_)return;
         NOTIFYICONDATAW tip{};
         tip.cbSize=sizeof(tip);tip.hWnd=taskbarOwner_;tip.uID=TRAY_ID;
-        tip.uFlags=NIF_TIP|NIF_SHOWTIP;
+        tip.uFlags=trayTooltipFlags();
         wcscpy_s(tip.szTip,text.c_str());
         trayTooltipApplied_=Shell_NotifyIconW(NIM_MODIFY,&tip)!=FALSE;
         if(trayTooltipApplied_)appliedTrayTooltip_=text;
@@ -3441,7 +3456,11 @@ private:
         }
         return CallNextHookEx(nullptr,code,wp,lp);
     }
-    void hideWheelPopup(){KillTimer(taskbarOwner_,TIMER_WHEEL_POPUP);if(wheelPopup_)ShowWindow(wheelPopup_,SW_HIDE);}
+    void hideWheelPopup(){
+        KillTimer(taskbarOwner_,TIMER_WHEEL_POPUP);
+        if(wheelPopup_)ShowWindow(wheelPopup_,SW_HIDE);
+        setTrayTooltipSuppressed(false);
+    }
     void stopTrayWheel(){if(trayWheelHook_){UnhookWindowsHookEx(trayWheelHook_);trayWheelHook_=nullptr;}if(wheelOwner_==this)wheelOwner_=nullptr;KillTimer(taskbarOwner_,TIMER_TRAY_WHEEL);hideWheelPopup();if(wheelPopup_){DestroyWindow(wheelPopup_);wheelPopup_=nullptr;}if(wheelPopupFont_){DeleteObject(wheelPopupFont_);wheelPopupFont_=nullptr;}wheelPopupLanguage_=-1;wheelRemainder_=0;}
     void syncTrayWheel(){
         if(!model_.preferences().trayWheelEnabled){stopTrayWheel();return;}
@@ -3460,9 +3479,10 @@ private:
         return DefWindowProcW(h,m,w,l);
     }
     void showWheelPopup(const std::wstring& label) {
-        refreshWheelBounds();if(IsRectEmpty(&wheelIconBounds_))return;
+        refreshWheelBounds();if(IsRectEmpty(&wheelIconBounds_)){hideWheelPopup();return;}
         if(!wheelPopup_){WNDCLASSW wc{};wc.hInstance=instance_;wc.lpfnWndProc=wheelPopupProc;wc.lpszClassName=L"NightLight.Tray.Wheel";RegisterClassW(&wc);wheelPopup_=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST|WS_EX_TRANSPARENT,wc.lpszClassName,L"",WS_POPUP,0,0,1,1,taskbarOwner_,nullptr,instance_,this);}
-        if(!wheelPopup_)return;
+        if(!wheelPopup_){hideWheelPopup();return;}
+        setTrayTooltipSuppressed(true);
         wheelPopupText_=label;
         const POINT iconCenter{(wheelIconBounds_.left+wheelIconBounds_.right)/2,(wheelIconBounds_.top+wheelIconBounds_.bottom)/2};
         HWND shell=WindowFromPoint(iconCenter);UINT targetDpi=shell?GetDpiForWindow(shell):dpi_;if(!targetDpi)targetDpi=96;
@@ -3478,12 +3498,17 @@ private:
         int x=(wheelIconBounds_.left+wheelIconBounds_.right-w)/2,y=wheelIconBounds_.top-h-scale(6);
         x=std::clamp(x,static_cast<int>(mi.rcMonitor.left),std::max(static_cast<int>(mi.rcMonitor.left),static_cast<int>(mi.rcMonitor.right)-w));
         if(y<mi.rcMonitor.top)y=wheelIconBounds_.bottom+scale(6);
-        SetWindowPos(wheelPopup_,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);InvalidateRect(wheelPopup_,nullptr,FALSE);SetTimer(taskbarOwner_,TIMER_WHEEL_POPUP,1300,nullptr);
+        if(!SetWindowPos(wheelPopup_,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW)){
+            hideWheelPopup();return;
+        }
+        InvalidateRect(wheelPopup_,nullptr,FALSE);
+        if(!SetTimer(taskbarOwner_,TIMER_WHEEL_POPUP,1300,nullptr))hideWheelPopup();
     }
     void adjustTrayWheel(int delta) {
         if(!model_.preferences().trayWheelEnabled || !hardwareInputReady() || schedulePreviewActive_ || !hasMonitor())return;
         if(displayRecoveryActive_ && model_.preferences().trayWheelMode==0)return;
         const int steps=nightlight::accumulateTrayWheel(wheelRemainder_,delta);if(!steps)return;
+        setTrayTooltipSuppressed(true);
         const int mode=model_.preferences().trayWheelMode;
         const auto increments=nightlight::hotkeyStepsFor(model_.preferences().hotkeySteps,L"");
         if(mode==0){if(!std::any_of(model_.monitors().begin(),model_.monitors().end(),[](const Monitor& m){return m.enabled;})){showWheelPopup(tr(L"Color temperature",L"Temperatura de cor")+L": "+tr(L"Not available",L"Indisponível"));return;}const int base=selectedMonitor()->enabled?selectedMonitor()->kelvin:std::find_if(model_.monitors().begin(),model_.monitors().end(),[](const Monitor& m){return m.enabled;})->kelvin;const int value=nightlight::steppedDisplayValue(base,steps,increments[2],increments[3],1000,6500);applyTemperature(value,false,true);SetTimer(taskbarOwner_,TIMER_SAVE_DDC,400,nullptr);syncColorWatchdog();showWheelPopup(tr(L"Color temperature",L"Temperatura de cor")+L": "+std::to_wstring(value)+L" K");}
@@ -3826,9 +3851,10 @@ private:
             NOTIFYICONDATAW update{};
             update.cbSize=sizeof(update);
             update.hWnd=taskbarOwner_; update.uID=TRAY_ID;
-            // Preserve the standard tooltip when replacing the theme icon.
-            update.uFlags=NIF_ICON|NIF_TIP|NIF_SHOWTIP; update.hIcon=next;
-            const auto text=trayTooltipText();
+            // Icon/theme refreshes must not re-enable the native tooltip
+            // while our wheel feedback is visible.
+            update.uFlags=NIF_ICON|trayTooltipFlags(); update.hIcon=next;
+            const auto text=effectiveTrayTooltipText();
             wcscpy_s(update.szTip,text.c_str());
             if(!Shell_NotifyIconW(NIM_MODIFY,&update)) { DestroyIcon(next);trayTooltipApplied_=false;updateTrayTooltip();return; }
             trayTooltipApplied_=true;appliedTrayTooltip_=text;
@@ -3844,11 +3870,11 @@ private:
         notify_.cbSize=sizeof(notify_);
         notify_.hWnd=taskbarOwner_;
         notify_.uID=TRAY_ID;
-        notify_.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP|NIF_SHOWTIP;
+        notify_.uFlags=NIF_MESSAGE|NIF_ICON|trayTooltipFlags();
         notify_.uCallbackMessage=WM_TRAY_ICON;
         refreshTrayIcon(true);
         notify_.hIcon=trayIcon_?trayIcon_:LoadIconW(instance_,MAKEINTRESOURCEW(ICON_RESOURCE));
-        wcscpy_s(notify_.szTip,trayTooltipText().c_str());
+        wcscpy_s(notify_.szTip,effectiveTrayTooltipText().c_str());
         if (!Shell_NotifyIconW(NIM_ADD,&notify_)) return false;
         notify_.uVersion=NOTIFYICON_VERSION_4;
         // Version 4 changes the callback wParam/lParam layout; mouse-down
@@ -4233,6 +4259,7 @@ private:
             const UINT event=trayVersion4_?LOWORD(lParam):
                 static_cast<UINT>(lParam);
             if(event==NIN_POPUPOPEN) {
+                if(trayTooltipSuppressed_)return 0;
                 updateTrayTooltip();
                 if(hardwareInputReady() && !displayRecoveryActive_)for(const auto& row:hardwareRows_)ddc_.poll(row.device);
                 return 0;
