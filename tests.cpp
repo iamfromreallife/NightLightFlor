@@ -279,6 +279,18 @@ int main() {
             check(monitorNeedsColorWatchdog(mon),"Failed NVIDIA setter remains retryable");
         }
         {
+            check(nvidiaNeutralWriteRequired(true,false,GammaRefresh::Normal),
+                "Existing journal authorizes neutral reset after backend change");
+            check(nvidiaNeutralWriteRequired(false,true,GammaRefresh::Restore),
+                "Explicit NVIDIA backend forces neutral reset even without journal");
+            check(!nvidiaNeutralWriteRequired(false,false,GammaRefresh::Restore) &&
+                  !nvidiaNeutralWriteRequired(false,true,GammaRefresh::Normal),
+                "Never reset an unowned non-NVIDIA calibration or repeat ordinary neutral writes");
+            check(!nvidiaCanSkipClean(true,GammaRefresh::Restore) &&
+                  nvidiaCanSkipClean(true,GammaRefresh::Normal),
+                "Recovery bypasses cached clean state");
+        }
+        {
             const auto neutral=buildNvidiaTargetRamp(6500);
             const auto warm=buildNvidiaTargetRamp(4000);
             check(neutral.size()==3072 && neutral[0]==0 && neutral[3069]==1 &&

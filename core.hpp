@@ -269,6 +269,14 @@ bool legacySoftwareCursorOverride(const std::wstring& value);
 bool clearLegacySoftwareCursorOverride();
 
 enum class GammaRefresh { Normal, Verify, Restore };
+// A neutral reset is authorized by the persisted journal or by the user's
+// explicit selection of the experimental NVIDIA backend with forced refresh.
+inline constexpr bool nvidiaNeutralWriteRequired(bool owned,bool optedIn,GammaRefresh refresh) {
+    return owned || (optedIn && refresh==GammaRefresh::Restore);
+}
+inline constexpr bool nvidiaCanSkipClean(bool clean,GammaRefresh refresh) {
+    return clean && refresh!=GammaRefresh::Restore;
+}
 struct GammaRampState { Ramp ramp{}; bool valid=false; };
 // Injectable transport keeps reset recovery and no-op suppression testable
 // without changing the test machine's displays.

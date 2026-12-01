@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <set>
 #include <utility>
+#include <memory>
 
 namespace nightlight {
 namespace fs = std::filesystem;
@@ -1185,7 +1186,7 @@ bool Model::applyNvidiaTargetColor(const Monitor& mon,bool active,GammaRefresh r
     const auto key=monitorProfileKey(mon);
     const int kelvin=active?mon.kelvin:6500;
     const auto last=targetGammaAccepted_.find(key);
-    if(!active && cleanTarget_.count(key)) return true;
+    if(!active && nvidiaCanSkipClean(cleanTarget_.count(key)!=0,refresh)) return true;
     if(active && refresh!=GammaRefresh::Restore &&
         last!=targetGammaAccepted_.end() && last->second==kelvin) return true;
     const auto path=directory_/L"nvidia-target-backup.json";
@@ -1200,28 +1201,40 @@ bool Model::applyNvidiaTargetColor(const Monitor& mon,bool active,GammaRefresh r
     }
     const auto jsonKey=toUtf8(key);
     const bool owned=journal.get(jsonKey).isObject();
-    if(!owned && !active) { cleanTarget_.insert(key); return true; }
+    if(!active && !nvidiaNeutralWriteRequired(owned,mon.nvidiaTargetColor,refresh)) {
+        cleanTarget_.insert(key); return true;
+    }
     cleanTarget_.erase(key);
     if(owned && !journal.get(jsonKey).get("restore_neutral").boolean(false)) return false;
     if(!targetGammaSdr(mon)) return false;
-    static NvidiaTargetApi api;
-    if(!api.available()) {
-        logNvidiaStatus(L"target gamma unavailable",-104); return false;
+    // A failed initialization or stale handle after a driver reset must
+    // not permanently disable this backend for the lifetime of the app.
+    static std::unique_ptr<NvidiaTargetApi> api;
+    if(!api) api=std::make_unique<NvidiaTargetApi>();
+    if(!api->available()) {
+        logNvidiaStatus(L"target gamma unavailable",-104);
+        api.reset();targetGammaAccepted_.erase(key);return false;
     }
-    std::uint32_t id=0;
     const auto name=toUtf8(mon.device);
-    const int idStatus=api.displayId(name.c_str(),&id);
-    if(idStatus!=0 || !id) { logNvidiaStatus(L"target gamma display ID",idStatus); return false; }
     if(!owned) {
         journal[jsonKey]["restore_neutral"]=true;
         if(!atomicWrite(path,journal.dump())) return false;
     }
     NvidiaTargetV1 target;
     target.rgb=buildNvidiaTargetRamp(kelvin);
-    if(!targetGammaSdr(mon)) return false;
-    const int status=api.setTarget(id,&target);
+    if(!targetGammaSdr(mon)) {targetGammaAccepted_.erase(key);return false;}
+    // Resolve the target again immediately before the write, never reuse
+    // a display ID from before a potentially slow journal flush.
+    std::uint32_t id=0;
+    const int idStatus=api->displayId(name.c_str(),&id);
+    if(idStatus!=0 || !id) {
+        logNvidiaStatus(L"target gamma display ID",idStatus);
+        api.reset();targetGammaAccepted_.erase(key);return false;
+    }
+    if(!targetGammaSdr(mon)) {targetGammaAccepted_.erase(key);return false;}
+    const int status=api->setTarget(id,&target);
     logNvidiaStatus(L"SetTargetGammaCorrection",status);
-    if(status!=0) { targetGammaAccepted_.erase(key); return false; }
+    if(status!=0) { targetGammaAccepted_.erase(key); api.reset(); return false; }
     if(active) targetGammaAccepted_[key]=kelvin;
     else {
         targetGammaAccepted_.erase(key);
@@ -1428,7 +1441,8 @@ bool Model::previewKelvin(size_t index, int kelvin) {
     root_["screen"]["kelvin"] = monitor.kelvin;
     // Multi-monitor sessions keep a fixed independent backend. An untouched
     // display does not need DC creation or another queued job on every drag.
-    applyDisplay(monitors_[index],GammaRefresh::Normal);
+    applyDisplay(monitors_[index],monitor.nvidiaTargetColor && target==6500?
+        GammaRefresh::Restore:GammaRefresh::Normal);
     return true;
 }
 bool Model::updateKelvin(size_t index, int kelvin) {
@@ -1440,7 +1454,8 @@ bool Model::updateEnabled(size_t index, bool enabled) {
     startupColorKeys_.erase(monitorProfileKey(monitors_[index]));
     monitors_[index].enabled = enabled;
     root_["screen"]["kelvin"] = monitors_[index].kelvin;
-    applyDisplay(monitors_[index],GammaRefresh::Normal);
+    applyDisplay(monitors_[index],monitors_[index].nvidiaTargetColor?
+        GammaRefresh::Restore:GammaRefresh::Normal);
     return persistProfile(index);
 }
 bool Model::updateColorBackend(size_t index,ColorBackend backend) {
