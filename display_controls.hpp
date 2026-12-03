@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <array>
+#include "update_version.hpp"
 namespace nightlight {
 // Preserve natural chip widths unless all chips and the link switch can fit
 // on one row by shortening monitor labels. Never shrink the link's label or
@@ -69,7 +70,7 @@ inline std::wstring formatTrayValue(std::optional<int> value,const wchar_t* unit
 // NOTIFYICONDATA tip has 127 usable UTF-16 code units.
 inline std::wstring displayTrayTooltip(const std::vector<TrayDisplayValues>& displays,
         const std::array<std::wstring,3>& labels,std::size_t limit=127) {
-    const std::wstring title=L"NightLight";
+    const std::wstring title=std::wstring(L"NightLight v")+kAppVersionWide;
     if(displays.empty())return title;
     const wchar_t* units[]{L" K",L"%",L"%"};
     bool identical=true;

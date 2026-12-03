@@ -64,13 +64,15 @@ int main() {
             const std::array<std::wstring,3> labels{L"Color temperature",L"Brightness",L"Contrast"};
             std::vector<TrayDisplayValues> values{{L"AOC",{4110,47,50}},{L"Ntech",{4110,47,50}}};
             const auto common=displayTrayTooltip(values,labels);
-            check(common==L"NightLight\nColor temperature: 4110 K\nBrightness: 47%\nContrast: 50%","Tray tooltip shows common values");
+            const auto title=std::wstring(L"NightLight v")+kAppVersionWide;
+            check(common==title+L"\nColor temperature: 4110 K\nBrightness: 47%\nContrast: 50%","Tray tooltip shows build version and common values");
+            check(displayTrayTooltip({},labels)==title,"Tray tooltip shows version without displays");
             values[1].values[1]=65;
             const auto differing=displayTrayTooltip(values,labels);
-            check(differing.find(L"AOC: 4110 K / 47% / 50%")!=std::wstring::npos && differing.find(L"Ntech: 4110 K / 65% / 50%")!=std::wstring::npos,"Tray tooltip shows individual values when they differ");
+            check(differing.rfind(title,0)==0 && differing.find(L"AOC: 4110 K / 47% / 50%")!=std::wstring::npos && differing.find(L"Ntech: 4110 K / 65% / 50%")!=std::wstring::npos,"Tray tooltip shows individual values when they differ");
             values[1].name=std::wstring(200,L'X');values[0].values[2]=std::nullopt;
             const auto compact=displayTrayTooltip(values,labels);
-            check(compact.size()<=127 && compact.find(L"47–65%")!=std::wstring::npos && compact.find(L"50% / —")!=std::wstring::npos,"Tray tooltip bounds length, preserves differing and unavailable values");
+            check(compact.rfind(title,0)==0 && compact.size()<=127 && compact.find(L"47–65%")!=std::wstring::npos && compact.find(L"50% / —")!=std::wstring::npos,"Tray tooltip bounds length, preserves differing and unavailable values");
 
         }
         {
