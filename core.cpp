@@ -1476,6 +1476,16 @@ bool Model::renameMonitor(size_t index, const std::wstring& alias) {
     monitors_[index].alias = alias;
     return persistProfile(index);
 }
+bool Model::updateColorSchedule(ColorSchedule schedule) {
+    if(!loaded_)return false;
+    auto previous=preferences_.colorSchedule;
+    preferences_.colorSchedule=normalizedSchedule(std::move(schedule));
+    if(save())return true;
+    preferences_.colorSchedule=std::move(previous);
+    // Rebuild the in-memory JSON on the next save, without retaining a
+    // failed enable/disable request as the live automation state.
+    return false;
+}
 void Model::updatePreferences(const Preferences& updated) {
     preferences_.locale = languageAt(languageIndex(updated.locale)).code;
     preferences_.theme = updated.theme==L"light"?L"light":

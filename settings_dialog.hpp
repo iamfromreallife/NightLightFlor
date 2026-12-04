@@ -11,7 +11,7 @@ public:
     using General=std::function<bool(int,int)>;
     using Backend=std::function<bool(const std::wstring&,int)>;
     using Hotkeys=std::function<bool(const std::wstring&,const std::array<int,4>&,const std::array<int,4>&)>;
-    using Schedule=std::function<void(nightlight::ColorSchedule)>;
+    using Schedule=std::function<bool(nightlight::ColorSchedule)>;
     using DisplayAction=std::function<bool(int,const std::wstring&,const std::wstring&)>;
 private:
     enum : int { GeneralTab=10,BehaviorTab=11,AutomationTab=12,AboutTab=13,
@@ -855,7 +855,13 @@ private:
             else if(!found->customTime){found->minute=*times[i];found->customTime=false;}
         }
         if(!nightlight::uniqueScheduleTimes(next.points)){showError(L"A solar time overlaps an existing custom time. Change the custom time and try again.",L"Uma hora solar coincide com uma hora personalizada. Altere a hora personalizada e tente novamente.");return;}
-        draft_=nightlight::normalizedSchedule(std::move(next));schedule_(draft_);rebuild();
+        next=nightlight::normalizedSchedule(std::move(next));
+        if(!schedule_(next)){
+            showError(L"Cannot write config.json beside the EXE. Choose a writable folder.",
+                L"Não é possível guardar config.json junto ao EXE. Escolha uma pasta com permissões de escrita.");
+            return;
+        }
+        draft_=std::move(next);rebuild();
     }
     void refreshEditorSolarTimes(bool force=false){
         if(!draftLoaded_||draft_.locationName.empty())return;
@@ -1162,7 +1168,19 @@ private:
         if(id>=DisplayFirst && static_cast<size_t>(id-DisplayFirst)<displayKeys_.size() && code==BN_CLICKED){displayAction_(0,displayKeys_[id-DisplayFirst],L"");repaintDisplays();return;}
         if(code==BN_CLICKED && choices_.count(id)){choose(id);return;}
         if(code==BN_CLICKED && checks_.count(id)){checks_[id]=!checks_[id];InvalidateRect(ctrl(id),nullptr,FALSE);}
-        if(id==ScheduleEnabled && code==BN_CLICKED){draft_.enabled=checked(id);return;}
+        if(id==ScheduleEnabled && code==BN_CLICKED){
+            // The on/off switch is a live setting, independent of the
+            // schedule editor's unapplied times, temperatures or invalid fields.
+            auto saved=read_().colorSchedule;
+            saved.enabled=checked(id);
+            if(!schedule_(std::move(saved)))
+                showError(L"Cannot write config.json beside the EXE. Choose a writable folder.",
+                    L"Não é possível guardar config.json junto ao EXE. Escolha uma pasta com permissões de escrita.");
+            draft_.enabled=read_().colorSchedule.enabled;
+            checks_[id]=draft_.enabled;
+            InvalidateRect(ctrl(id),nullptr,FALSE);
+            return;
+        }
         if(id==Transition && code==CBN_SELCHANGE){if(!collectTimes()){choices_[id].selected=static_cast<int>(draft_.mode);SetWindowTextW(ctrl(id),choices_[id].values[choices_[id].selected].c_str());return;}draft_.mode=static_cast<nightlight::ScheduleMode>(selection(id));PostMessageW(window_,WM_APP+1,0,0);return;}
         if(id==PointAdd && code==BN_CLICKED){addSchedulePoint();return;}
         if(id==SetLocation && code==BN_CLICKED){openLocation();return;}
@@ -1210,7 +1228,16 @@ private:
         if((id==Previous || id==Next) && code==BN_CLICKED){
             behaviorPage_+=id==Next?1:-1;rebuild();return;
         }
-        if(id==ApplySchedule && code==BN_CLICKED){if(!collectTimes())return;draft_=nightlight::normalizedSchedule(draft_);schedule_(draft_);rebuild();return;}
+        if(id==ApplySchedule && code==BN_CLICKED){
+            if(!collectTimes())return;
+            auto next=nightlight::normalizedSchedule(draft_);
+            if(!schedule_(next)){
+                showError(L"Cannot write config.json beside the EXE. Choose a writable folder.",
+                    L"Não é possível guardar config.json junto ao EXE. Escolha uma pasta com permissões de escrita.");
+                return;
+            }
+            draft_=std::move(next);rebuild();return;
+        }
         if(id==DimSettings && code==BN_CLICKED){dim_();return;}
     }
     LRESULT dispatch(UINT msg,WPARAM wp,LPARAM lp){

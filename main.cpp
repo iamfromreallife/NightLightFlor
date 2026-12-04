@@ -2843,7 +2843,15 @@ private:
                 return false;
             },
             [this](const std::wstring& key,const std::array<int,4>& values,const std::array<int,4>& steps){return applyGlobalHotkeys(key,values,steps);},
-            [this](nightlight::ColorSchedule schedule){auto p=model_.preferences();p.colorSchedule=schedule;model_.updatePreferences(p);syncColorSchedule();},
+            [this](nightlight::ColorSchedule schedule)->bool {
+                if(!model_.updateColorSchedule(std::move(schedule)))return false;
+                // Cancel the real timer immediately, even when a preview
+                // is active. Clear the preview using the new enabled state.
+                if(!model_.preferences().colorSchedule.enabled)
+                    previewScheduledTemperature(std::nullopt);
+                syncColorSchedule();
+                return true;
+            },
             [this](std::optional<int> kelvin){previewScheduledTemperature(kelvin);},
             [this]{openInactiveSettings();},
             []{bool enabled=false;return SUCCEEDED(nightlight::queryStartupTask(enabled)) && enabled;},

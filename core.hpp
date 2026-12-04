@@ -311,6 +311,7 @@ public:
     bool updateColorBackend(size_t index,ColorBackend backend);
     bool renameMonitor(size_t index, const std::wstring& alias);
     void updatePreferences(const Preferences& updated);
+    bool updateColorSchedule(ColorSchedule schedule);
     bool hasHardwarePercent(const std::wstring& device,bool contrast) const;
     int hardwarePercent(const std::wstring& device,bool contrast) const;
     bool rememberHardwarePercent(const std::wstring& device,bool contrast,int percent);

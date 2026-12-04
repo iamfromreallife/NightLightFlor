@@ -5,7 +5,7 @@
 #include <string_view>
 namespace nightlight {
 #ifndef NIGHTLIGHT_VERSION
-#define NIGHTLIGHT_VERSION "2.0.5"
+#define NIGHTLIGHT_VERSION "2.0.6"
 #endif
 #define NIGHTLIGHT_WIDE_IMPL(x) L##x
 #define NIGHTLIGHT_WIDE(x) NIGHTLIGHT_WIDE_IMPL(x)

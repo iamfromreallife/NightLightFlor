@@ -1230,6 +1230,29 @@ int main() {
             check(foundAlias,"Migration retains named disconnected monitor profiles");
         }
         {
+            Model model(root);check(model.load(),"Load enabled schedule before toggling");
+            const auto prior=model.preferences().colorSchedule;
+            check(prior.enabled,"Existing enabled schedule");
+            auto disabled=prior;disabled.enabled=false;
+            check(model.updateColorSchedule(disabled) && !model.preferences().colorSchedule.enabled,
+                "Disable schedule immediately");
+            {
+                Model reopened(root);check(reopened.load(),"Reload disabled schedule");
+                const auto& saved=reopened.preferences().colorSchedule;
+                check(!saved.enabled && saved.points.size()==prior.points.size() &&
+                      saved.points.front().minute==prior.points.front().minute &&
+                      saved.points.front().kelvin==prior.points.front().kelvin &&
+                      saved.locationName==prior.locationName && saved.mode==prior.mode &&
+                      saved.transitionMinutes==prior.transitionMinutes,
+                      "Disabled state persists without losing schedule settings");
+            }
+            check(model.updateColorSchedule(prior),"Re-enable schedule");
+            {
+                Model reopened(root);check(reopened.load() && reopened.preferences().colorSchedule.enabled,
+                    "Re-enabled schedule survives restart");
+            }
+        }
+        {
             Model model(root);check(model.load(),"Reload config for save idempotence");
             WIN32_FILE_ATTRIBUTE_DATA before{},after{};
             check(GetFileAttributesExW(cfg.c_str(),GetFileExInfoStandard,&before),"Read saved timestamp");
