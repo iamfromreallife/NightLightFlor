@@ -16,7 +16,7 @@ NightLight is a lightweight, portable Windows utility for adjusting display colo
 - Light, dark and system themes; English and European Portuguese.
 - Low idle overhead through event-driven workers, deferred hardware discovery, and drawing-buffer cleanup when hidden.
 
-## NVIDIA context-menu fix
+## NVIDIA chromium glitches fix
 
 On some NVIDIA systems, Windows Night Light, f.lux or conventional GPU gamma correction can cause dark flashes or abnormal fade-in effects in Chromium-based browser context menus when Multiplane Overlay (MPO) is active.
 
