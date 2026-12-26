@@ -194,6 +194,21 @@ Ramp buildAppliedRamp(int kelvin, bool enabled, const Ramp* originalRamp) {
     return buildKelvinRamp(kelvin);
 }
 
+Ramp sanitizeOriginalRamp(const Ramp& captured) {
+    // If NightLight was previously terminated abnormally while applying a warm
+    // GDI gamma ramp, avoid capturing that warm tint as the "original" baseline
+    // (which would leave the screen orange on disable/exit). Preserve subtle
+    // ICC calibrations where blue is still close to full scale.
+    const bool looksWarmFiltered =
+        captured.red[0] == 0 && captured.green[0] == 0 && captured.blue[0] == 0 &&
+        captured.red[255] >= 62000 &&
+        captured.blue[255] < 54000 &&
+        captured.blue[255] <= captured.green[255] &&
+        captured.green[255] <= captured.red[255];
+    if (looksWarmFiltered) return buildKelvinRamp(6500);
+    return captured;
+}
+
 int sliderPositionFromX(int x,int left,int right,int minimum,int maximum) {
     if (right<=left || maximum<=minimum) return minimum;
     const auto span=static_cast<std::int64_t>(right)-left;
@@ -516,6 +531,13 @@ bool Model::load() {
             loaded_ = false;
             return false;
         }
+        WIN32_FILE_ATTRIBUTE_DATA current{};
+        if (GetFileAttributesExW(configPath_.c_str(),GetFileExInfoStandard,&current) &&
+            current.nFileSizeHigh==0 && current.nFileSizeLow==data.size()) {
+            savedDocument_=data;
+            savedStamp_=current.ftLastWriteTime;
+            savedStampValid_=true;
+        }
     } else {
         const bool present=fs::exists(configPath_,ec);
         if (ec || present) { lastError_=L"Cannot read config.json; your file has not been modified."; return false; }
@@ -819,15 +841,38 @@ void Model::pauseColorWrites() {
     if(colorWritesPaused_) return;
     colorWritesPaused_=true;
     std::lock_guard<std::mutex> guard(gammaMutex_);
+    ++gammaTopologyEpoch_;
     pendingGamma_.clear();
     gammaResults_.clear();
     for(auto& item:newestGeneration_) ++item.second;
     for(auto& monitor:monitors_) monitor.gammaStatus=0;
 }
-void Model::beginDisplayRecovery() {
+void Model::resetWakeStability() {
     wakeCandidate_.clear();
     wakeConsistentSamples_=0;
+}
+void Model::beginDisplayRecovery() {
+    resetWakeStability();
     pauseColorWrites();
+}
+bool Model::topologyMatchesCurrent() const {
+    if (monitors_.empty()) return false;
+    const auto physical=queryPhysicalDisplayTargets();
+    if (!physical.complete) return false;
+    EnumerateContext context;
+    context.targets=&physical;
+    if (!EnumDisplayMonitors(nullptr,nullptr,enumerateMonitors,
+                             reinterpret_cast<LPARAM>(&context)) ||
+        !context.complete || context.entries.size()!=monitors_.size())
+        return false;
+    for (const auto& mon:monitors_) {
+        const bool found=std::any_of(context.entries.begin(),context.entries.end(),
+            [&](const Monitor& live) {
+                return live.device==mon.device && samePhysicalMonitor(mon,live);
+            });
+        if (!found) return false;
+    }
+    return true;
 }
 void Model::reassertWakeColors() {
     if(colorWritesPaused_) return;
@@ -901,10 +946,8 @@ bool Model::refreshMonitors(bool afterWake,bool* stable) {
         return a.device<b.device;
     });
     if (afterWake) {
-        // QueryDisplayConfig can report still-active-but-unavailable targets.
-        // Never replace live monitors with such a partial/suspect snapshot.
-        if (!physical.complete || !context.complete ||
-            !wakeTopologyIsUsable(monitors_,entries)) {
+        const bool complete=physical.complete && context.complete;
+        if (!topologySnapshotValid(entries)) {
             beginDisplayRecovery();
             return false;
         }
@@ -914,8 +957,14 @@ bool Model::refreshMonitors(bool afterWake,bool* stable) {
             wakeCandidate_=entries;
             wakeConsistentSamples_=1;
         }
-        // Two identical samples, on distinct timer ticks, are required.
-        if (wakeConsistentSamples_<2) { pauseColorWrites(); return false; }
+        // Fast-path: 2 identical complete samples matching all previous
+        // monitors. Fallback: 5 identical valid samples (~5s) so unplugging
+        // a monitor, turning off a DP screen, or switching to Clone mode
+        // never deadlocks the remaining displays.
+        if (!wakeTopologySettled(monitors_,entries,complete,wakeConsistentSamples_)) {
+            pauseColorWrites();
+            return false;
+        }
         colorWritesPaused_=false;
         if (stable) *stable=true;
     } else {
@@ -939,6 +988,7 @@ bool Model::refreshMonitors(bool afterWake,bool* stable) {
     }
     {
         std::lock_guard<std::mutex> guard(gammaMutex_);
+        ++gammaTopologyEpoch_;
         pendingGamma_.clear();
         gammaResults_.clear();
         for(auto& entry:newestGeneration_) ++entry.second;
@@ -998,7 +1048,8 @@ bool Model::moveMonitor(size_t from,size_t to) {
 void Model::adoptOriginal(const std::wstring& device, HDC dc) {
     if (originals_.find(device) != originals_.end()) return;
     Ramp baseline{};
-    if (GetDeviceGammaRamp(dc, &baseline)) originals_.emplace(device, baseline);
+    if (GetDeviceGammaRamp(dc, &baseline))
+        originals_.emplace(device, sanitizeOriginalRamp(baseline));
 }
 void Model::setStatusWindow(HWND window) {
     std::lock_guard<std::mutex> guard(gammaMutex_);
@@ -1052,16 +1103,20 @@ bool Model::applyHardwareColor(const Monitor& mon,bool active) {
     // Monitor firmware can retain its settings after a crash or power loss.
     // A later disable/exit/restart can restore from this recovery journal.
     const auto journalPath=directory_/L"hardware-color-backup.json";
-    portable::Json journal=portable::Json::object();
-    std::string document;
-    if (readWholeFile(journalPath,document)) {
-        try { journal=portable::Json::parse(document); }
-        catch (...) { return false; }
-        if (!journal.isObject()) return false;
-    } else {
-        const DWORD attrs=GetFileAttributesW(journalPath.c_str());
-        if (attrs!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND) return false;
+    if (!hardwareJournalLoaded_) {
+        hardwareJournal_=portable::Json::object();
+        std::string document;
+        if (readWholeFile(journalPath,document)) {
+            try { hardwareJournal_=portable::Json::parse(document); }
+            catch (...) { return false; }
+            if (!hardwareJournal_.isObject()) return false;
+        } else {
+            const DWORD attrs=GetFileAttributesW(journalPath.c_str());
+            if (attrs!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND) return false;
+        }
+        hardwareJournalLoaded_=true;
     }
+    auto& journal=hardwareJournal_;
     const auto key=toUtf8(monitorProfileKey(mon));
     const auto& record=journal.get(key);
     const bool saved=record.isObject();
@@ -1086,8 +1141,10 @@ bool Model::applyHardwareColor(const Monitor& mon,bool active) {
         } else original[i]=current[i];
     }
     if (!saved) {
-        for (size_t i=0;i<3;++i) journal[key][keys[i]]=static_cast<int>(original[i]);
-        if (!atomicWrite(journalPath,journal.dump())) return false;
+        auto nextJournal=journal;
+        for (size_t i=0;i<3;++i) nextJournal[key][keys[i]]=static_cast<int>(original[i]);
+        if (!atomicWrite(journalPath,nextJournal.dump())) return false;
+        journal=std::move(nextJournal);
     }
     const auto gains=kelvinGains(mon.kelvin);
     const std::array<double,3> factors{gains.red,gains.green,gains.blue};
@@ -1108,8 +1165,10 @@ bool Model::applyHardwareColor(const Monitor& mon,bool active) {
         return false;
     }
     if (!active) {
-        std::get<portable::Json::Object>(journal.value).erase(key);
-        if (!atomicWrite(journalPath,journal.dump())) return false;
+        auto nextJournal=journal;
+        std::get<portable::Json::Object>(nextJournal.value).erase(key);
+        if (!atomicWrite(journalPath,nextJournal.dump())) return false;
+        journal=std::move(nextJournal);
         cleanHardware_.insert(physicalKey);
     }
     return true;
@@ -1179,6 +1238,9 @@ static bool targetGammaSdr(const Monitor& mon) {
     return DisplayConfigGetDeviceInfo(&info.header)==ERROR_SUCCESS &&
         !info.advancedColorEnabled;
 }
+struct Model::NvidiaApiHolder {
+    NvidiaTargetApi api;
+};
 bool Model::applyNvidiaTargetColor(const Monitor& mon,bool active,GammaRefresh refresh) {
     // No reliable target-gamma getter has been established. Only opt in
     // from user-confirmed default NVIDIA colour settings; restore identity
@@ -1190,15 +1252,19 @@ bool Model::applyNvidiaTargetColor(const Monitor& mon,bool active,GammaRefresh r
     if(active && refresh!=GammaRefresh::Restore &&
         last!=targetGammaAccepted_.end() && last->second==kelvin) return true;
     const auto path=directory_/L"nvidia-target-backup.json";
-    portable::Json journal=portable::Json::object();
-    std::string document;
-    if(readWholeFile(path,document)) {
-        try { journal=portable::Json::parse(document); } catch(...) { return false; }
-        if(!journal.isObject()) return false;
-    } else {
-        const DWORD attrs=GetFileAttributesW(path.c_str());
-        if(attrs!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND) return false;
+    if (!nvidiaJournalLoaded_) {
+        nvidiaJournal_=portable::Json::object();
+        std::string document;
+        if(readWholeFile(path,document)) {
+            try { nvidiaJournal_=portable::Json::parse(document); } catch(...) { return false; }
+            if(!nvidiaJournal_.isObject()) return false;
+        } else {
+            const DWORD attrs=GetFileAttributesW(path.c_str());
+            if(attrs!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND) return false;
+        }
+        nvidiaJournalLoaded_=true;
     }
+    auto& journal=nvidiaJournal_;
     const auto jsonKey=toUtf8(key);
     const bool owned=journal.get(jsonKey).isObject();
     if(!active && !nvidiaNeutralWriteRequired(owned,mon.nvidiaTargetColor,refresh)) {
@@ -1206,40 +1272,41 @@ bool Model::applyNvidiaTargetColor(const Monitor& mon,bool active,GammaRefresh r
     }
     cleanTarget_.erase(key);
     if(owned && !journal.get(jsonKey).get("restore_neutral").boolean(false)) return false;
-    if(!targetGammaSdr(mon)) return false;
-    // A failed initialization or stale handle after a driver reset must
-    // not permanently disable this backend for the lifetime of the app.
-    static std::unique_ptr<NvidiaTargetApi> api;
-    if(!api) api=std::make_unique<NvidiaTargetApi>();
-    if(!api->available()) {
+    if(!targetGammaSdr(mon)) { targetGammaAccepted_.erase(key); return false; }
+    // Owned by Model (never a function-local static) so NvAPI_Unload /
+    // FreeLibrary runs cleanly before process teardown.
+    if(!nvidiaApi_) nvidiaApi_=std::make_unique<NvidiaApiHolder>();
+    if(!nvidiaApi_->api.available()) {
         logNvidiaStatus(L"target gamma unavailable",-104);
-        api.reset();targetGammaAccepted_.erase(key);return false;
+        nvidiaApi_.reset();targetGammaAccepted_.erase(key);return false;
     }
     const auto name=toUtf8(mon.device);
     if(!owned) {
-        journal[jsonKey]["restore_neutral"]=true;
-        if(!atomicWrite(path,journal.dump())) return false;
+        auto nextJournal=journal;
+        nextJournal[jsonKey]["restore_neutral"]=true;
+        if(!atomicWrite(path,nextJournal.dump())) return false;
+        journal=std::move(nextJournal);
+        // Re-verify SDR/identity only after a potentially slow disk flush.
+        if(!targetGammaSdr(mon)) {targetGammaAccepted_.erase(key);return false;}
     }
     NvidiaTargetV1 target;
     target.rgb=buildNvidiaTargetRamp(kelvin);
-    if(!targetGammaSdr(mon)) {targetGammaAccepted_.erase(key);return false;}
-    // Resolve the target again immediately before the write, never reuse
-    // a display ID from before a potentially slow journal flush.
     std::uint32_t id=0;
-    const int idStatus=api->displayId(name.c_str(),&id);
+    const int idStatus=nvidiaApi_->api.displayId(name.c_str(),&id);
     if(idStatus!=0 || !id) {
         logNvidiaStatus(L"target gamma display ID",idStatus);
-        api.reset();targetGammaAccepted_.erase(key);return false;
+        nvidiaApi_.reset();targetGammaAccepted_.erase(key);return false;
     }
-    if(!targetGammaSdr(mon)) {targetGammaAccepted_.erase(key);return false;}
-    const int status=api->setTarget(id,&target);
+    const int status=nvidiaApi_->api.setTarget(id,&target);
     logNvidiaStatus(L"SetTargetGammaCorrection",status);
-    if(status!=0) { targetGammaAccepted_.erase(key); api.reset(); return false; }
+    if(status!=0) { targetGammaAccepted_.erase(key); nvidiaApi_.reset(); return false; }
     if(active) targetGammaAccepted_[key]=kelvin;
     else {
         targetGammaAccepted_.erase(key);
-        std::get<portable::Json::Object>(journal.value).erase(jsonKey);
-        if(!atomicWrite(path,journal.dump())) return false;
+        auto nextJournal=journal;
+        std::get<portable::Json::Object>(nextJournal.value).erase(jsonKey);
+        if(!atomicWrite(path,nextJournal.dump())) return false;
+        journal=std::move(nextJournal);
         cleanTarget_.insert(key);
     }
     return true;
@@ -1251,16 +1318,24 @@ void Model::gammaLoop() {
     // the pointer. The hardware cursor usually bypasses gamma ramp changes,
     // so its white pixels remain white (driver-dependent).
     std::map<std::wstring,GammaRampState> appliedRamps;
+    std::uint64_t lastEpoch=0;
     while (true) {
         MSG message{};
         while (PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
             TranslateMessage(&message); DispatchMessageW(&message);
         }
         std::map<std::wstring,GammaJob> batch;
+        std::uint64_t epoch=0;
         {
             std::lock_guard<std::mutex> guard(gammaMutex_);
             if (gammaStopping_) break;
+            epoch=gammaTopologyEpoch_;
             batch.swap(pendingGamma_);
+        }
+        if (epoch!=lastEpoch) {
+            appliedRamps.clear();
+            targetGammaAccepted_.clear();
+            lastEpoch=epoch;
         }
         if (batch.empty()) {
             if (gammaEvent_) {
@@ -1515,6 +1590,7 @@ void Model::restoreOriginals() {
         applyNvidiaTargetColor(mon,false,GammaRefresh::Restore);
         applyHardwareColor(mon,false);
         if (!gammaTouched_.count(monitorProfileKey(mon))) continue;
+        if (!mon.physicalId.empty() && !uniquePhysicalTarget(mon)) continue;
         const auto original=originals_.find(monitorProfileKey(mon));
         if (original==originals_.end()) continue;
         HDC dc=CreateDCW(L"DISPLAY",mon.device.c_str(),nullptr,nullptr);
@@ -1523,6 +1599,7 @@ void Model::restoreOriginals() {
             DeleteDC(dc);
         }
     }
+    nvidiaApi_.reset();
     originals_.clear();
     gammaTouched_.clear();
 }

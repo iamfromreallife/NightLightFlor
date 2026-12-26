@@ -11,15 +11,26 @@ struct ReleaseResult {
     bool ok=false;
     std::string tag,notes;
 };
-inline ReleaseResult fetchLatestRelease() {
+inline ReleaseResult fetchLatestRelease(std::atomic<bool>* cancelled=nullptr,
+                                        std::atomic<HINTERNET>* activeSession=nullptr) {
     struct Http {
         HINTERNET value=nullptr;
-        ~Http(){if(value)WinHttpCloseHandle(value);}
+        std::atomic<HINTERNET>* tracked=nullptr;
+        ~Http(){
+            if(tracked) {
+                HINTERNET h=tracked->exchange(nullptr,std::memory_order_acq_rel);
+                if(h) WinHttpCloseHandle(h);
+            } else if(value) WinHttpCloseHandle(value);
+        }
     };
+    if(cancelled && cancelled->load(std::memory_order_acquire)) return {};
     const auto agent=std::wstring(L"NightLight/")+kAppVersionWide;
-    Http session{WinHttpOpen(agent.c_str(),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
-    if(!session.value) return {};
+    HINTERNET rawSession=WinHttpOpen(agent.c_str(),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
+    if(!rawSession) return {};
+    if(activeSession) activeSession->store(rawSession,std::memory_order_release);
+    Http session{rawSession,activeSession};
+    if(cancelled && cancelled->load(std::memory_order_acquire)) return {};
     WinHttpSetTimeouts(session.value,5000,5000,5000,5000);
     Http connection{WinHttpConnect(session.value,L"api.github.com",INTERNET_DEFAULT_HTTPS_PORT,0)};
     if(!connection.value) return {};
@@ -41,6 +52,7 @@ inline ReleaseResult fetchLatestRelease() {
     char buffer[8192];
     const auto start=GetTickCount64();
     for(;;) {
+        if(cancelled && cancelled->load(std::memory_order_acquire)) return {};
         DWORD read=0;
         if(GetTickCount64()-start>20000 || !WinHttpReadData(request.value,buffer,sizeof(buffer),&read)) return {};
         if(!read) break;
@@ -61,19 +73,27 @@ inline ReleaseResult fetchLatestRelease() {
         return {true,std::move(tag),std::move(notes)};
     } catch(...) {return {};}
 }
-// The request owns only its shared result, never HWNDs or application state.
-// No UI-thread network I/O, no resident worker, no shutdown wait.
+// The request owns its worker thread and cancels WinHTTP cleanly on teardown.
 struct UpdateRequest {
     std::atomic<bool> done{false};
+    std::atomic<bool> cancelled{false};
+    std::atomic<HINTERNET> session{nullptr};
     ReleaseResult result;
+    std::thread worker;
+    ~UpdateRequest() {
+        cancelled.store(true,std::memory_order_release);
+        if(HINTERNET h=session.exchange(nullptr,std::memory_order_acq_rel))
+            WinHttpCloseHandle(h);
+        if(worker.joinable()) worker.join();
+    }
 };
 inline std::shared_ptr<UpdateRequest> beginUpdateRequest() {
     try {
         auto request=std::make_shared<UpdateRequest>();
-        std::thread([request]{
-            try {request->result=fetchLatestRelease();} catch(...) {}
-            request->done.store(true,std::memory_order_release);
-        }).detach();
+        request->worker=std::thread([raw=request.get()]{
+            try {raw->result=fetchLatestRelease(&raw->cancelled,&raw->session);} catch(...) {}
+            raw->done.store(true,std::memory_order_release);
+        });
         return request;
     } catch(...) {return {};}
 }

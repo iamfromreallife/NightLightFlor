@@ -65,6 +65,7 @@ struct WmiBrightness::Impl {
     HRESULT initialized=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     Com<IWbemServices> services;
     std::map<std::wstring,ULONGLONG> negativeCache;
+    std::map<std::wstring,WmiBrightnessPanel> positiveCache;
     ~Impl() {
         // Release proxies before leaving COM on this worker thread.
         if (services.value) { services.value->Release(); services.value=nullptr; }
@@ -99,13 +100,27 @@ struct WmiBrightness::Impl {
 };
 WmiBrightness::WmiBrightness():impl_(std::make_unique<Impl>()) {}
 WmiBrightness::~WmiBrightness()=default;
-void WmiBrightness::clearCache() { impl_->negativeCache.clear(); }
+void WmiBrightness::clearCache() {
+    impl_->negativeCache.clear();
+    impl_->positiveCache.clear();
+}
 WmiBrightnessPanel WmiBrightness::find(const std::wstring& device) {
     // Retry negative WMI discovery after 30 seconds or topology changes.
     const auto now=GetTickCount64();
     auto cached=impl_->negativeCache.find(device);
     if(cached!=impl_->negativeCache.end() && now<cached->second) return {};
     if(cached!=impl_->negativeCache.end()) impl_->negativeCache.erase(cached);
+    if(const auto pos=impl_->positiveCache.find(device);pos!=impl_->positiveCache.end()) {
+        auto selected=pos->second;
+        const auto selectedIdentity=normalizeMonitorInstance(selected.instance);
+        selected.readable=false;
+        impl_->query(L"SELECT * FROM WmiMonitorBrightness",[&](IWbemClassObject* object) {
+            if (!active(object) || normalizeMonitorInstance(stringProperty(object,L"InstanceName"))!=selectedIdentity) return;
+            DWORD value=0;
+            if (numberProperty(object,L"CurrentBrightness",value) && value<=100) { selected.readable=true; selected.percent=static_cast<int>(value); }
+        });
+        return selected;
+    }
     DisplayContext display{device};
     EnumDisplayMonitors(nullptr,nullptr,enumerateDisplay,reinterpret_cast<LPARAM>(&display));
     if (!display.found) return {};
@@ -136,6 +151,7 @@ WmiBrightnessPanel WmiBrightness::find(const std::wstring& device) {
         return {};
     }
     auto selected=std::move(matches.front());
+    impl_->positiveCache[device]=selected;
     const auto selectedIdentity=normalizeMonitorInstance(selected.instance);
     impl_->query(L"SELECT * FROM WmiMonitorBrightness",[&](IWbemClassObject* object) {
         if (!active(object) || normalizeMonitorInstance(stringProperty(object,L"InstanceName"))!=selectedIdentity) return;

@@ -68,17 +68,54 @@ inline std::vector<CityLocation> searchCities(const std::wstring& text,int langu
 // Slippy-map world pixels at the selected zoom; x wraps, y is clamped.
 inline MapPoint projectCity(const CityLocation& city,int zoom){return projectMapPoint(city.latitude,city.longitude,zoom);}
 struct CityTile {std::string png;int x=0,y=0,zoom=0;};
+inline std::filesystem::path mapCacheDirectory() {
+    // Keep portable cache beside NightLight.exe when writable; fall back to
+    // LocalAppData only if the executable folder is read-only.
+    std::error_code ec;
+    try {
+        auto portable=executableDirectory()/L"MapCache";
+        std::filesystem::create_directories(portable,ec);
+        if(!ec) return portable;
+    } catch(...) {}
+    wchar_t path[32768]{};
+    const DWORD len=GetEnvironmentVariableW(L"LOCALAPPDATA",path,32768);
+    if(len && len<32768) {
+        auto fallback=std::filesystem::path(path)/L"NightLight"/L"MapCache";
+        std::filesystem::create_directories(fallback,ec);
+        if(!ec) return fallback;
+    }
+    return {};
+}
+inline void pruneExpiredMapCache(const std::filesystem::path& dir) {
+    if(dir.empty()) return;
+    std::error_code ec;
+    const auto now=std::filesystem::file_time_type::clock::now();
+    unsigned checked=0;
+    for(const auto& entry:std::filesystem::directory_iterator(dir,ec)) {
+        if(ec || ++checked>128) break;
+        if(!entry.is_regular_file(ec)) continue;
+        const auto age=now-entry.last_write_time(ec);
+        if(!ec && age>=std::chrono::hours(24*7))
+            std::filesystem::remove(entry.path(),ec);
+    }
+}
 inline CityTile cityTile(int zoom,int x,int y){
     const int n=1<<zoom;x=((x%n)+n)%n;
     CityTile tile{{},x,y,zoom};if(y<0||y>=n)return tile;
     // Visible tiles only; cache for seven days, no speculative prefetch.
-    std::filesystem::path cache;try{wchar_t path[32768]{};const DWORD len=GetEnvironmentVariableW(L"LOCALAPPDATA",path,32768);
-        if(len && len<32768){cache=std::filesystem::path(path)/L"NightLight"/L"MapCache";std::filesystem::create_directories(cache);cache/=std::to_wstring(zoom)+L"-"+std::to_wstring(x)+L"-"+std::to_wstring(y)+L".png";
+    std::filesystem::path cacheDir,cache;
+    try{
+        cacheDir=mapCacheDirectory();
+        if(!cacheDir.empty()){
+            cache=cacheDir/(std::to_wstring(zoom)+L"-"+std::to_wstring(x)+L"-"+std::to_wstring(y)+L".png");
             if(std::filesystem::exists(cache)&&std::filesystem::file_size(cache)<1024*1024&&std::filesystem::file_time_type::clock::now()-std::filesystem::last_write_time(cache)<std::chrono::hours(24*7)){
                 std::ifstream f(cache,std::ios::binary);tile.png.assign(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());if(tile.png.size()>8&&tile.png.compare(0,8,"\x89PNG\r\n\x1a\n",8)==0)return tile;}}}catch(...){cache.clear();}
     tile.png=locationGet(L"tile.openstreetmap.org",L"/"+std::to_wstring(zoom)+L"/"+std::to_wstring(x)+L"/"+std::to_wstring(y)+L".png",1024*1024);
     if(tile.png.size()<8||tile.png.compare(0,8,"\x89PNG\r\n\x1a\n",8)!=0){tile.png.clear();return tile;}
-    if(!cache.empty())try{std::ofstream f(cache,std::ios::binary|std::ios::trunc);f.write(tile.png.data(),static_cast<std::streamsize>(tile.png.size()));}catch(...){}return tile;
+    if(!cache.empty())try{
+        std::ofstream f(cache,std::ios::binary|std::ios::trunc);f.write(tile.png.data(),static_cast<std::streamsize>(tile.png.size()));
+        pruneExpiredMapCache(cacheDir);
+    }catch(...){}return tile;
 }
 inline std::vector<CityTile> visibleCityTiles(int zoom,MapPoint center,int width,int height){
     std::vector<CityTile> tiles;
@@ -92,8 +129,14 @@ inline std::vector<CityTile> visibleCityTiles(int zoom,MapPoint center,int width
         for(size_t i=0;i<jobs.size();++i)try{tiles[start+i]=jobs[i].get();}catch(...){}
     }return tiles;
 }
-template<class T> struct LocationRequest {std::atomic<bool> done{false};bool ok=false;T result;};
+template<class T> struct LocationRequest {
+    std::atomic<bool> done{false};
+    bool ok=false;
+    T result;
+    std::thread worker;
+    ~LocationRequest(){if(worker.joinable())worker.join();}
+};
 template<class T,class F> inline std::shared_ptr<LocationRequest<T>> beginLocationRequest(F f){
-    try{auto p=std::make_shared<LocationRequest<T>>();std::thread([p,f=std::move(f)]{try{p->result=f();p->ok=true;}catch(...){}p->done.store(true,std::memory_order_release);}).detach();return p;}catch(...){return {};}
+    try{auto p=std::make_shared<LocationRequest<T>>();p->worker=std::thread([raw=p.get(),f=std::move(f)]{try{raw->result=f();raw->ok=true;}catch(...){}raw->done.store(true,std::memory_order_release);});return p;}catch(...){return {};}
 }
 }

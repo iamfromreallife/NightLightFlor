@@ -123,6 +123,7 @@ std::filesystem::path executableDirectory();
 // and clean shutdown use the original captured monitor ramp instead.
 Ramp buildKelvinRamp(int kelvin);
 Ramp buildAppliedRamp(int kelvin, bool enabled, const Ramp* originalRamp);
+Ramp sanitizeOriginalRamp(const Ramp& captured);
 bool sameRamp(const Ramp& a, const Ramp& b);
 
 // A generous, DPI-scaled mouse target independent of the narrow visual rail.
@@ -292,7 +293,9 @@ public:
     bool load();
     bool save();
     bool refreshMonitors(bool afterWake=false,bool* stable=nullptr);
+    bool topologyMatchesCurrent() const;
     void beginDisplayRecovery();
+    void resetWakeStability();
     void reassertWakeColors();
     void armStartupColorTransition() { startupColorArmed_=true; }
     bool startupColorActive() const { return !startupColorKeys_.empty(); }
@@ -343,6 +346,12 @@ private:
     bool applyHardwareColor(const Monitor& monitor,bool active);
     std::set<std::wstring> cleanHardware_,cleanTarget_;
     bool applyNvidiaTargetColor(const Monitor& monitor,bool active,GammaRefresh refresh);
+    struct NvidiaApiHolder;
+    std::unique_ptr<NvidiaApiHolder> nvidiaApi_;
+    portable::Json hardwareJournal_=portable::Json::object();
+    bool hardwareJournalLoaded_=false;
+    portable::Json nvidiaJournal_=portable::Json::object();
+    bool nvidiaJournalLoaded_=false;
     std::map<std::wstring,int> targetGammaAccepted_; // worker-only cache, not readback
     std::set<std::wstring> gammaTouched_; // worker only, read after join
     void gammaLoop();
@@ -359,6 +368,7 @@ private:
     std::map<std::wstring, GammaJob> pendingGamma_;
     std::map<std::wstring, std::uint64_t> newestGeneration_;
     std::map<std::wstring, int> gammaResults_;
+    std::uint64_t gammaTopologyEpoch_=0;
     HANDLE gammaEvent_=nullptr;
     std::thread gammaThread_;
     bool gammaStopping_ = false;

@@ -7,6 +7,9 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
+#include <wtsapi32.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -61,7 +64,7 @@ namespace {
 constexpr int ID_DDC_SLIDER_BASE = 5000, ID_DDC_MONITOR_BASE = 6000;
 constexpr int ID_RENAME_EDIT = 1006;
 constexpr int ID_GAMMA = 1010, ID_REFRESH = 1012, ID_SCREEN_OFF = 1013, ID_LINK_DISPLAYS=1014;
-constexpr UINT TIMER_TRAY_WHEEL=28,TIMER_WHEEL_POPUP=29,TIMER_CAPTURE_LOG=30;
+constexpr UINT TIMER_TRAY_WHEEL=28,TIMER_WHEEL_POPUP=29,TIMER_CAPTURE_LOG=30,TIMER_FAST_COLOR_REASSERT=31;
 constexpr UINT WM_TRAY_WHEEL=WM_APP+46;
 constexpr UINT TIMER_GAMMA = 11;
 constexpr UINT TIMER_SAVE_DDC = 13;
@@ -71,6 +74,8 @@ constexpr UINT TIMER_VERIFY_COLOR = 14, TIMER_READ_DDC = 15;
 // The interactive-session notification also covers display sleep without a
 // topology change (WM_DISPLAYCHANGE alone does not).
 constexpr GUID displayStateGuid{0x2b84c20e,0xad23,0x4ddf,{0x93,0xdb,0x05,0xff,0xbd,0x7e,0xfc,0xa5}};
+constexpr GUID monitorInterfaceGuid{0xe6f07b5f,0xee97,0x4a90,{0xb0,0x76,0x33,0xf5,0x7b,0xf4,0xea,0xa7}};
+constexpr GUID displayArrivalGuid{0x1ca05180,0xa699,0x450a,{0x9a,0x0c,0xde,0x4f,0xbe,0x3d,0xdd,0x89}};
 constexpr int ID_MONITOR_BASE = 2000;
 constexpr int ID_TRAY_DISABLE_BASE = 3000, ID_TRAY_EXIT = 3999;
 constexpr int ID_UPDATE_MANUAL=12001;
@@ -224,7 +229,8 @@ private:
         correctionCount_.store(count+1,std::memory_order_release);
         // Only a real physical event or a power-state transition schedules
         // this extra request. No polling, retry timer or synchronous broadcast.
-        PostMessageW(HWND_BROADCAST,WM_SYSCOMMAND,SC_MONITORPOWER,2);
+        HWND target=powerWindow_.load(std::memory_order_acquire);
+        PostMessageW(target?target:HWND_BROADCAST,WM_SYSCOMMAND,SC_MONITORPOWER,2);
     }
     void run(const std::shared_ptr<std::promise<bool>>& started) {
         MSG message{};
@@ -243,6 +249,7 @@ private:
         HWND powerWindow=registered?
             CreateWindowExW(0,kPowerClass,L"",0,0,0,0,0,
                             HWND_MESSAGE,nullptr,instance,this):nullptr;
+        powerWindow_.store(powerWindow,std::memory_order_release);
         HPOWERNOTIFY powerNotify=powerWindow?
             RegisterPowerSettingNotification(powerWindow,&consoleDisplayStateGuid,
                                               DEVICE_NOTIFY_WINDOW_HANDLE):nullptr;
@@ -282,6 +289,7 @@ private:
         active_.store(false,std::memory_order_release);
         offRequested_.store(false,std::memory_order_release);
         current_.store(nullptr,std::memory_order_release);
+        powerWindow_.store(nullptr,std::memory_order_release);
         if (powerNotify) UnregisterPowerSettingNotification(powerNotify);
         if (powerWindow) DestroyWindow(powerWindow);
         if (registered) UnregisterClassW(kPowerClass,instance);
@@ -301,6 +309,7 @@ private:
     std::atomic<ULONGLONG> deadline_{0};
     std::atomic<DWORD> threadId_{0};
     std::atomic<DWORD> generation_{0};
+    std::atomic<HWND> powerWindow_{nullptr};
 };
 std::atomic<ScreenOffInputGuard*> ScreenOffInputGuard::current_{nullptr};
 
@@ -1032,7 +1041,13 @@ public:
         // monitor's work area; left-hand monitors may use negative coordinates.
         RECT proposed{x,y,x+windowWidth,y+windowHeight};
         MONITORINFO screen{sizeof(screen)};
-        if (GetMonitorInfoW(MonitorFromRect(&proposed,MONITOR_DEFAULTTONEAREST),&screen)) {
+        HMONITOR targetMonitor=MonitorFromRect(&proposed,MONITOR_DEFAULTTONEAREST);
+        UINT monDpiX=0,monDpiY=0;
+        if (targetMonitor && SUCCEEDED(GetDpiForMonitor(targetMonitor,MDT_EFFECTIVE_DPI,&monDpiX,&monDpiY)) && monDpiX)
+            dpi_=monDpiX;
+        else if (const UINT sysDpi=GetDpiForSystem())
+            dpi_=sysDpi;
+        if (GetMonitorInfoW(targetMonitor,&screen)) {
             const RECT area=screen.rcWork;
             windowWidth=std::clamp(windowWidth,px(200),
                 std::max(px(200),static_cast<int>(area.right-area.left)));
@@ -1151,13 +1166,17 @@ private:
     size_t screenDragSlot_=0;
     std::vector<RECT> screenDragSlots_;
     HPOWERNOTIFY displayPowerNotification_=nullptr;
+    HDEVNOTIFY monitorNotify_=nullptr, displayArrivalNotify_=nullptr;
+    bool sessionNotifyRegistered_=false;
     bool displayAwake_=true;
     bool displayRecoveryActive_=false;
     bool restoreDdcAfterWake_=false;
     unsigned recoveryPass_=0;
     bool recoveryHardwareStable_=false;
+    unsigned recoveryPendingWaits_=0;
     unsigned recoverySettleChecks_=0;
     bool recoveryVerificationIssued_=false;
+    unsigned fastColorReassertPass_=0;
     bool startupColorTimer_=false;
     int hardwareTop_ = 0;
     int hardwareHeight_ = 186;
@@ -1673,6 +1692,16 @@ private:
         // discovery and writes will run after stable physical enumeration.
         ensureHardwareRows();
         displayPowerNotification_=RegisterPowerSettingNotification(taskbarOwner_,&displayStateGuid,DEVICE_NOTIFY_WINDOW_HANDLE);
+        sessionNotifyRegistered_=WTSRegisterSessionNotification(taskbarOwner_,NOTIFY_FOR_THIS_SESSION)!=FALSE;
+        auto registerDisplayInterface=[this](const GUID& guid) {
+            DEV_BROADCAST_DEVICEINTERFACE_W filter{};
+            filter.dbcc_size=sizeof(filter);
+            filter.dbcc_devicetype=DBT_DEVTYP_DEVICEINTERFACE;
+            filter.dbcc_classguid=guid;
+            return RegisterDeviceNotificationW(taskbarOwner_,&filter,DEVICE_NOTIFY_WINDOW_HANDLE);
+        };
+        monitorNotify_=registerDisplayInterface(monitorInterfaceGuid);
+        displayArrivalNotify_=registerDisplayInterface(displayArrivalGuid);
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         trayReady_ = addTray();
         syncTrayWheel();
@@ -2579,20 +2608,39 @@ private:
         lastDimCursor_=cursor;haveDimInput_=true;
 
         // A video can play on another display or behind the focused window.
-        // Sample all system media sessions, plus the old foreground fallback.
+        // Only poll media/PDH/screen-motion when at least one eligible display
+        // is already shaded or within 10 seconds of dimming, avoiding DWM/GPU
+        // overhead and micro-stutters during active use or gaming.
+        const auto initial=std::max(dimResetAt_,inputKnown?inputAt:now);
+        const ULONGLONG dimThresholdMs=static_cast<ULONGLONG>(nightlight::normalizeDimSeconds(pref.dimSeconds))*1000;
+        const ULONGLONG precheckLeadMs=10000;
+        bool needMediaCheck=!dimOverlays_.empty();
+        if(!needMediaCheck) {
+            for(const auto& entry:dimDisplays_) {
+                if(!dimsEntry(pref,entry)) continue;
+                const auto it=lastDisplayActivity_.find(entry.profileKey);
+                const ULONGLONG lastAct=it!=lastDisplayActivity_.end()?it->second:initial;
+                const ULONGLONG idleMs=now>=lastAct?now-lastAct:0;
+                if(idleMs+precheckLeadMs>=dimThresholdMs) { needMediaCheck=true; break; }
+            }
+        }
         DWORD foregroundPid=0;
         if(foreground)GetWindowThreadProcessId(foreground,&foregroundPid);
-        if(!lastMediaRequest_ || lastMediaWindow_!=foreground || lastMediaPid_!=foregroundPid ||
-            now-lastMediaRequest_>=2000) {
-            foregroundMedia_.request(foreground,foregroundPid,dimOverlays_.shadedDisplays());
-            lastMediaWindow_=foreground;lastMediaPid_=foregroundPid;lastMediaRequest_=now;
+        if(needMediaCheck) {
+            if(!lastMediaRequest_ || lastMediaWindow_!=foreground || lastMediaPid_!=foregroundPid ||
+                now-lastMediaRequest_>=2000) {
+                foregroundMedia_.request(foreground,foregroundPid,dimOverlays_.shadedDisplays());
+                lastMediaWindow_=foreground;lastMediaPid_=foregroundPid;lastMediaRequest_=now;
+            }
+        } else if(lastMediaRequest_) {
+            foregroundMedia_.clear();
+            lastMediaWindow_=nullptr;lastMediaPid_=0;lastMediaRequest_=0;
         }
-        const auto media=foregroundMedia_.result();
-        const bool globalVideo=nightlight::confirmedForegroundMedia(media.videoPlaying,media.sampled,now);
-        const bool foregroundPlaying=media.window==foreground && media.pid==foregroundPid &&
+        const auto media=needMediaCheck?foregroundMedia_.result():nightlight::ForegroundMediaResult{};
+        const bool globalVideo=needMediaCheck && nightlight::confirmedForegroundMedia(media.videoPlaying,media.sampled,now);
+        const bool foregroundPlaying=needMediaCheck && media.window==foreground && media.pid==foregroundPid &&
             nightlight::confirmedForegroundMedia(media.playing,media.sampled,now);
-        const bool mediaFresh=nightlight::confirmedForegroundMedia(true,media.sampled,now);
-        const auto initial=std::max(dimResetAt_,inputKnown?inputAt:now);
+        const bool mediaFresh=needMediaCheck && nightlight::confirmedForegroundMedia(true,media.sampled,now);
         for(const auto& entry:dimDisplays_) {
             const auto& mon=entry.monitor;
             if(!dimsEntry(pref,entry)) {dimOverlays_.remove(mon.device);continue;}
@@ -2668,7 +2716,7 @@ private:
         return true;
     }
     void runGlobalHotkey(int id,LPARAM message) {
-        if(shuttingDown_ || hotkeysSuspended_ || schedulePreviewActive_ || !displayAwake_ || displayRecoveryActive_ || screenOffGuard_.guarding())return;
+        if(shuttingDown_ || hotkeysSuspended_ || schedulePreviewActive_ || !hardwareInputReady())return;
         const auto it=registeredHotkeys_.find(id);if(it==registeredHotkeys_.end())return;
         const auto& key=it->second.first;const int action=it->second.second;
         const auto& groups=model_.preferences().hotkeys;
@@ -2732,7 +2780,7 @@ private:
         if(shuttingDown_ || !model_.preferences().colorSchedule.enabled){
             KillTimer(taskbarOwner_,TIMER_COLOR_SCHEDULE);return;
         }
-        if(schedulePreviewActive_ || !displayAwake_ || displayRecoveryActive_ || model_.startupColorActive() || screenOffGuard_.guarding()){
+        if(schedulePreviewActive_ || !hardwareInputReady() || model_.startupColorActive()){
             SetTimer(taskbarOwner_,TIMER_COLOR_SCHEDULE,1000,nullptr);return;
         }
         SYSTEMTIME local{};GetLocalTime(&local);
@@ -2958,11 +3006,21 @@ private:
             syncInactiveDimming();
         }
     }
-    void scheduleDisplayRecovery() {
+    void triggerFastColorReassert() {
+        if (!displayAwake_ || displayRecoveryActive_ || shuttingDown_) return;
+        fastColorReassertPass_=0;
+        model_.reassertWakeColors();
+        syncColorWatchdog();
+        SetTimer(taskbarOwner_,TIMER_FAST_COLOR_REASSERT,500,nullptr);
+    }
+    void scheduleDisplayRecovery(bool resetProgress=true) {
         schedulePreviewActive_=false;
+        KillTimer(taskbarOwner_,TIMER_FAST_COLOR_REASSERT);
+        fastColorReassertPass_=0;
         if (!displayRecoveryActive_) {
             manualRecoveryHardware_.clear();
             recoveryPass_=0;
+            recoveryPendingWaits_=0;
             recoverySettleChecks_=0;
             recoveryVerificationIssued_=false;
             // Commit any active rename/drag while the old device mapping is
@@ -2976,6 +3034,14 @@ private:
             // Discard any in-flight DDC observations before re-detection.
             ddc_.invalidateTopology();
             model_.beginDisplayRecovery();
+        } else if (resetProgress) {
+            // A second resolution/topology change during an active recovery
+            // must restart the restore passes instead of skipping them.
+            recoveryPass_=0;
+            recoveryPendingWaits_=0;
+            recoverySettleChecks_=0;
+            recoveryVerificationIssued_=false;
+            model_.resetWakeStability();
         }
         displayRecoveryActive_=true;
         recoveryHardwareStable_=false;
@@ -3457,10 +3523,8 @@ private:
         auto* self=wheelOwner_;
         if(code==HC_ACTION && wp==WM_MOUSEWHEEL && self && !self->shuttingDown_ && !self->trayMenuOpen_ && self->wheelShellPid_){
             const auto& input=*reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-            if(PtInRect(&self->wheelIconBounds_,input.pt)){
-                DWORD pid=0;GetWindowThreadProcessId(WindowFromPoint(input.pt),&pid);
-                if(pid==self->wheelShellPid_)PostMessageW(self->taskbarOwner_,WM_TRAY_WHEEL,static_cast<WPARAM>(static_cast<INT_PTR>(static_cast<short>(HIWORD(input.mouseData)))),MAKELPARAM(input.pt.x,input.pt.y));
-            }
+            DWORD pid=0;GetWindowThreadProcessId(WindowFromPoint(input.pt),&pid);
+            if(pid==self->wheelShellPid_)PostMessageW(self->taskbarOwner_,WM_TRAY_WHEEL,static_cast<WPARAM>(static_cast<INT_PTR>(static_cast<short>(HIWORD(input.mouseData)))),MAKELPARAM(input.pt.x,input.pt.y));
         }
         return CallNextHookEx(nullptr,code,wp,lp);
     }
@@ -3475,7 +3539,7 @@ private:
         if(trayWheelHook_)return;
         wheelOwner_=this;trayWheelHook_=SetWindowsHookExW(WH_MOUSE_LL,trayWheelProc,instance_,0);
         if(!trayWheelHook_){wheelOwner_=nullptr;auto p=model_.preferences();p.trayWheelEnabled=false;model_.updatePreferences(p);return;}
-        refreshWheelBounds();SetTimer(taskbarOwner_,TIMER_TRAY_WHEEL,500,nullptr);
+        refreshWheelBounds();
     }
     static LRESULT CALLBACK wheelPopupProc(HWND h,UINT m,WPARAM w,LPARAM l){
         auto* self=reinterpret_cast<NativeApp*>(GetWindowLongPtrW(h,GWLP_USERDATA));
@@ -3514,7 +3578,6 @@ private:
     }
     void adjustTrayWheel(int delta) {
         if(!model_.preferences().trayWheelEnabled || !hardwareInputReady() || schedulePreviewActive_ || !hasMonitor())return;
-        if(displayRecoveryActive_ && model_.preferences().trayWheelMode==0)return;
         const int steps=nightlight::accumulateTrayWheel(wheelRemainder_,delta);if(!steps)return;
         setTrayTooltipSuppressed(true);
         const int mode=model_.preferences().trayWheelMode;
@@ -3595,10 +3658,10 @@ private:
                 L"NightLight",MB_OK|MB_ICONWARNING);
             return;
         }
-        // Exactly one asynchronous display-off broadcast per button press.
+        // Exactly one asynchronous display-off request per button press.
         // Subsequent requests occur only on physical input or a real wake,
         // at most 8 and no more often than every 450ms during protection.
-        if (PostMessageW(HWND_BROADCAST,WM_SYSCOMMAND,
+        if (PostMessageW(taskbarOwner_?taskbarOwner_:window_,WM_SYSCOMMAND,
                          SC_MONITORPOWER,2)) {
             screenOffGuard_.markOffRequested();
         } else {
@@ -4108,8 +4171,10 @@ private:
     LRESULT dispatch(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam) {
         if (taskbarCreated_ && msg==taskbarCreated_) {
             trayReady_=false;
-            if (addTray()) KillTimer(taskbarOwner_,TIMER_TRAY_RETRY);
-            else SetTimer(taskbarOwner_,TIMER_TRAY_RETRY,1000,nullptr);
+            if (addTray()) {
+                KillTimer(taskbarOwner_,TIMER_TRAY_RETRY);
+                if (trayWheelHook_) refreshWheelBounds();
+            } else SetTimer(taskbarOwner_,TIMER_TRAY_RETRY,1000,nullptr);
             return 0;
         }
         switch (msg) {
@@ -4199,7 +4264,9 @@ private:
                 SetWindowPos(hwnd,nullptr,suggested->left,suggested->top,
                     suggested->right-suggested->left,suggested->bottom-suggested->top,
                     SWP_NOZORDER|SWP_NOACTIVATE);
-            updateFonts(); layout(); refreshTrayIcon(); return 0;
+            updateFonts(); layout(); refreshTrayIcon();
+            if (trayWheelHook_) refreshWheelBounds();
+            return 0;
         }
         case WM_FONTCHANGE:
             textWidths_.clear();
@@ -4213,6 +4280,7 @@ private:
         case WM_THEMECHANGED:
         case WM_SETTINGCHANGE:
             updateMotionPreference(); updateTheme(); syncGammaButton();
+            if (trayWheelHook_) refreshWheelBounds();
             return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint(); return 0;
@@ -4397,20 +4465,55 @@ private:
                 repaint(); return 0;
             }
             break;
-        case WM_DISPLAYCHANGE:
-        case WM_DEVICECHANGE:
-            captureSnapshot("Display topology notification");dimTopologyDirty_=true;
-            if (msg==WM_DISPLAYCHANGE) {
-                // Remove any old-coordinate overlay before the next tick.
-                if(dimSettings_) dimSettings_->cancelTest();
-                dimOverlays_.clear();
-                pageSurface_.reset();
-                for (auto& item:interactions_) item.second.surface.reset();
-                // Drivers often reset DDC/CI levels when a panel reconnects.
-                restoreDdcAfterWake_=true;
+        case WM_WTSSESSION_CHANGE:
+            if (wParam==WTS_SESSION_UNLOCK || wParam==WTS_CONSOLE_CONNECT || wParam==WTS_REMOTE_CONNECT) {
+                captureSnapshot("Session unlock/connect");
+                dimTopologyDirty_=true;
+                if (displayAwake_) {
+                    if (displayRecoveryActive_) scheduleDisplayRecovery(true);
+                    else triggerFastColorReassert();
+                }
             }
-            scheduleDisplayRecovery();
             return 0;
+        case WM_DISPLAYCHANGE: {
+            captureSnapshot("Display mode/topology notification");
+            dimTopologyDirty_=true;
+            // Remove any old-coordinate overlay before the next tick.
+            if(dimSettings_) dimSettings_->cancelTest();
+            dimOverlays_.clear();
+            pageSurface_.reset();
+            for (auto& item:interactions_) item.second.surface.reset();
+            if (trayWheelHook_) refreshWheelBounds();
+            // Fast path for in-place resolution/refresh-rate changes where the
+            // physical monitor topology did not change: reassert colour immediately
+            // without wiping DDC cache, pausing colour writes, or reverting OSD edits.
+            if (!displayRecoveryActive_ && displayAwake_ && model_.topologyMatchesCurrent()) {
+                triggerFastColorReassert();
+                if (ddcVisible_ && windowPresented()) pollHardware();
+                return 0;
+            }
+            // Topology changed or display is waking: run full recovery.
+            restoreDdcAfterWake_=true;
+            scheduleDisplayRecovery(true);
+            return 0;
+        }
+        case WM_DEVICECHANGE: {
+            // Ignore non-display USB/audio/Bluetooth device events.
+            if ((wParam!=DBT_DEVICEARRIVAL && wParam!=DBT_DEVICEREMOVECOMPLETE) || !lParam)
+                return TRUE;
+            const auto* header=reinterpret_cast<const DEV_BROADCAST_HDR*>(lParam);
+            if (header->dbch_devicetype!=DBT_DEVTYP_DEVICEINTERFACE)
+                return TRUE;
+            const auto* iface=reinterpret_cast<const DEV_BROADCAST_DEVICEINTERFACE_W*>(lParam);
+            if (!IsEqualGUID(iface->dbcc_classguid,monitorInterfaceGuid) &&
+                !IsEqualGUID(iface->dbcc_classguid,displayArrivalGuid))
+                return TRUE;
+            captureSnapshot("Monitor interface arrival/removal");
+            dimTopologyDirty_=true;
+            restoreDdcAfterWake_=true;
+            scheduleDisplayRecovery(true);
+            return TRUE;
+        }
         case WM_POWERBROADCAST:
             captureSnapshot("Power broadcast");
             if (wParam==PBT_POWERSETTINGCHANGE && lParam) {
@@ -4430,13 +4533,14 @@ private:
                             restoreDdcAfterWake_=true;
                         }
                         KillTimer(taskbarOwner_,TIMER_DISPLAYS);
+                        KillTimer(taskbarOwner_,TIMER_FAST_COLOR_REASSERT);
                         displayRecoveryActive_=false;
                         recoveryHardwareStable_=false;
                         syncHardware();
                         syncColorWatchdog(); syncHardwarePoll(); syncInactiveDimming();
                     } else {
                         if(!wasAwake) {restoreDdcAfterWake_=true;dimTopologyDirty_=true;}
-                        scheduleDisplayRecovery();
+                        scheduleDisplayRecovery(true);
                         syncInactiveDimming();
                         // The screen-off input guard may still be preventing
                         // an accidental immediate wake. Defer recovery.
@@ -4444,12 +4548,21 @@ private:
                             SetTimer(taskbarOwner_,TIMER_DISPLAYS,3500,nullptr);
                     }
                 }
-            } else if (wParam==PBT_APMRESUMEAUTOMATIC || wParam==PBT_APMRESUMESUSPEND) {
+            } else if (wParam==PBT_APMRESUMESUSPEND) {
                 displayAwake_=true;
                 dimTopologyDirty_=true;
                 restoreDdcAfterWake_=true;
-                scheduleDisplayRecovery();
+                scheduleDisplayRecovery(true);
                 syncInactiveDimming();
+            } else if (wParam==PBT_APMRESUMEAUTOMATIC) {
+                // Background maintenance wake may leave displays off; only start
+                // recovery immediately if displays are already reported awake.
+                dimTopologyDirty_=true;
+                restoreDdcAfterWake_=true;
+                if (displayAwake_) {
+                    scheduleDisplayRecovery(true);
+                    syncInactiveDimming();
+                }
             } else if (wParam==PBT_APMSUSPEND) {
                 if(dimSettings_) dimSettings_->cancelTest();
                 resetDimActivity();
@@ -4459,6 +4572,7 @@ private:
                 ddc_.invalidateTopology();
                 model_.beginDisplayRecovery();
                 KillTimer(taskbarOwner_,TIMER_DISPLAYS);
+                KillTimer(taskbarOwner_,TIMER_FAST_COLOR_REASSERT);
                 recoveryHardwareStable_=false;
                 syncHardware();
                 syncColorWatchdog(); syncHardwarePoll(); syncInactiveDimming();
@@ -4467,7 +4581,19 @@ private:
         case WM_HOTKEY:
             runGlobalHotkey(static_cast<int>(wParam),lParam);return 0;
         case WM_TIMER:
-            if(wParam==TIMER_TRAY_WHEEL){refreshWheelBounds();return 0;}
+            if(wParam==TIMER_TRAY_WHEEL){KillTimer(taskbarOwner_,TIMER_TRAY_WHEEL);return 0;}
+            if(wParam==TIMER_FAST_COLOR_REASSERT) {
+                KillTimer(taskbarOwner_,TIMER_FAST_COLOR_REASSERT);
+                if (!displayAwake_ || displayRecoveryActive_ || shuttingDown_) return 0;
+                constexpr UINT followups[]{1500,4000};
+                if (!dragging_ && !schedulePreviewActive_) {
+                    model_.reassertWakeColors();
+                    syncColorWatchdog();
+                }
+                if (fastColorReassertPass_<std::size(followups))
+                    SetTimer(taskbarOwner_,TIMER_FAST_COLOR_REASSERT,followups[fastColorReassertPass_++],nullptr);
+                return 0;
+            }
             if(wParam==TIMER_WHEEL_POPUP){hideWheelPopup();return 0;}
             if(wParam==TIMER_CAPTURE_LOG){captureSnapshot("Periodic state");return 0;}
             if(wParam==TIMER_FOCUS_TO_TRAY){tickFocusToTray();return 0;}
@@ -4536,6 +4662,7 @@ private:
                     manualRecoveryHardware_.clear();
                     recoveryPass_=0;
                     syncHardware();
+                    recoveryPendingWaits_=0;
                     recoverySettleChecks_=0;
                     recoveryVerificationIssued_=false;
                     SetTimer(taskbarOwner_,TIMER_DISPLAYS,1000,nullptr);
@@ -4547,6 +4674,7 @@ private:
                     ddc_.invalidateTopology();
                     manualRecoveryHardware_.clear();
                     recoveryPass_=0;
+                    recoveryPendingWaits_=0;
                     recoverySettleChecks_=0;
                     recoveryVerificationIssued_=false;
                     restoreDdcAfterWake_=true;
@@ -4563,7 +4691,7 @@ private:
                 // A notification may have temporarily blocked controls during
                 // a later verification pass; re-enable on the stable sample.
                 if(recoveryPass_>0)syncHardware();
-                constexpr UINT delays[]{1500,2500,4000,6000,8000,12000};
+                constexpr UINT delays[]{1000,2000,4000,7000};
                 if(recoveryPass_<std::size(delays)) {
                     // Reassert ALL screens, including ones already marked
                     // successful. A driver can accept a LUT before its
@@ -4577,10 +4705,22 @@ private:
                         const bool savedBrightness=model_.hasHardwarePercent(mon.device,false);
                         const bool savedContrast=model_.hasHardwarePercent(mon.device,true);
                         ddc_.seed(mon.device,brightness,contrast,savedBrightness,savedContrast);
-                        if(restoreDdcAfterWake_)
-                            ddc_.restore(mon.device,brightness,contrast,
-                                savedBrightness && !manualRecoveryHardware_.count({nightlight::monitorProfileKey(mon),false}),
-                                savedContrast && !manualRecoveryHardware_.count({nightlight::monitorProfileKey(mon),true}),mon.physicalId);
+                        const auto current=ddc_.state(mon.device);
+                        if(restoreDdcAfterWake_) {
+                            const bool needBrightness=savedBrightness &&
+                                !manualRecoveryHardware_.count({nightlight::monitorProfileKey(mon),false}) &&
+                                !(recoveryPass_>0 && current.brightness.restoreVerified);
+                            const bool needContrast=savedContrast &&
+                                !manualRecoveryHardware_.count({nightlight::monitorProfileKey(mon),true}) &&
+                                !(recoveryPass_>0 && current.contrast.restoreVerified);
+                            if(needBrightness || needContrast)
+                                ddc_.restore(mon.device,brightness,contrast,needBrightness,needContrast,mon.physicalId);
+                        }
+                        // Slow-booting monitors without saved DDC values still
+                        // need discovery retried if pass 0/1 found nothing yet.
+                        if(recoveryPass_>0 && !current.loading &&
+                           !current.brightness.supported && !current.contrast.supported)
+                            ddc_.refresh(mon.device);
                     }
                     const auto delay=delays[recoveryPass_++];
                     if(recoveryPass_==1) refreshHardware();
@@ -4600,9 +4740,9 @@ private:
                         const auto current=ddc_.state(mon.device);
                         writePending=writePending || current.brightness.pending || current.contrast.pending;
                     }
-                    if(writePending && recoverySettleChecks_<3) {
-                        ++recoverySettleChecks_;
-                        SetTimer(taskbarOwner_,TIMER_DISPLAYS,6000,nullptr);
+                    if(writePending && recoveryPendingWaits_<3) {
+                        ++recoveryPendingWaits_;
+                        SetTimer(taskbarOwner_,TIMER_DISPLAYS,4000,nullptr);
                         return 0;
                     }
                     for(const auto& mon:model_.monitors()) ddc_.refresh(mon.device);
@@ -4631,8 +4771,8 @@ private:
                 if((pending || failed) && recoverySettleChecks_++<3) {
                     model_.retryFailedColors();
                     // A retry needs another verification after its grace period.
-                    if(failed) recoveryVerificationIssued_=false;
-                    SetTimer(taskbarOwner_,TIMER_DISPLAYS,6000,nullptr);
+                    if(failed) { recoveryVerificationIssued_=false; recoveryPendingWaits_=0; }
+                    SetTimer(taskbarOwner_,TIMER_DISPLAYS,5000,nullptr);
                     return 0;
                 }
                 ddc_.finishRestore();
@@ -4642,6 +4782,7 @@ private:
                 if(model_.preferences().colorSchedule.enabled)tickColorSchedule();
                 syncInactiveDimming();
                 recoveryPass_=0;
+                recoveryPendingWaits_=0;
                 recoveryVerificationIssued_=false;
                 syncHardware();
                 syncColorWatchdog(); syncHardwarePoll();
@@ -4659,12 +4800,14 @@ private:
                 model_.save();
                 if(dimSettings_) dimSettings_->cancelTest();
                 dimOverlays_.clear();
+                ddc_.stop();
                 model_.restoreOriginals();
             }
             return 0;
         case WM_DESTROY:
             shuttingDown_=true;
             stopTrayWheel();KillTimer(taskbarOwner_,TIMER_CAPTURE_LOG);
+            KillTimer(taskbarOwner_,TIMER_FAST_COLOR_REASSERT);
             if(settingsWindow_)settingsWindow_->close();
             clearGlobalHotkeys();KillTimer(taskbarOwner_,TIMER_COLOR_SCHEDULE);KillTimer(taskbarOwner_,TIMER_FOCUS_TO_TRAY);
             if(updateWindow_)updateWindow_->close();
@@ -4685,6 +4828,9 @@ private:
              stopAnimationTimer();
             KillTimer(taskbarOwner_,TIMER_VERIFY_COLOR); KillTimer(taskbarOwner_,TIMER_READ_DDC); KillTimer(taskbarOwner_,TIMER_DISPLAYS);
             if (displayPowerNotification_) { UnregisterPowerSettingNotification(displayPowerNotification_); displayPowerNotification_=nullptr; }
+            if (monitorNotify_) { UnregisterDeviceNotification(monitorNotify_); monitorNotify_=nullptr; }
+            if (displayArrivalNotify_) { UnregisterDeviceNotification(displayArrivalNotify_); displayArrivalNotify_=nullptr; }
+            if (sessionNotifyRegistered_) { WTSUnRegisterSessionNotification(taskbarOwner_); sessionNotifyRegistered_=false; }
             KillTimer(taskbarOwner_,TIMER_GAMMA);
             KillTimer(taskbarOwner_,TIMER_SAVE_DDC);
             KillTimer(taskbarOwner_,TIMER_SAVE_WINDOW);
@@ -4739,7 +4885,7 @@ private:
         // are handled by the actual frame to avoid duplicate processing.
         if(app && app->window_ && IsWindow(app->window_) && !app->shuttingDown_ &&
            (msg==WM_TIMER || msg==WM_HOTKEY || msg==WM_TRAY_ICON || msg==WM_TRAY_WHEEL || msg==WM_GAMMA_COMPLETE ||
-            msg==nightlight::WM_DDC_COMPLETE ||
+            msg==nightlight::WM_DDC_COMPLETE || msg==WM_WTSSESSION_CHANGE || msg==WM_DEVICECHANGE ||
             (app->taskbarCreated_ && msg==app->taskbarCreated_) ||
             (msg==WM_POWERBROADCAST && wp==PBT_POWERSETTINGCHANGE)))
             return app->dispatch(app->window_,msg,wp,lp);

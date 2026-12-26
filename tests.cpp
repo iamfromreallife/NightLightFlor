@@ -1289,6 +1289,77 @@ int main() {
             { Model model(root);check(model.load(),"Load before locale switch");auto p=model.preferences();p.locale=l.code;model.updatePreferences(p);check(model.preferences().locale==l.code,"Apply locale"); }
             { Model model(root);check(model.load() && model.preferences().locale==l.code,"Persist locale across restart"); }
         }
+        // Recovery resilience, DDC range fallback, ramp sanitization, and v2.1 version checks.
+        {
+            check(std::string(kAppVersion)=="2.1" && parseReleaseVersion(kAppVersion)==ReleaseVersion{2,1,0},
+                "Application version is 2.1");
+
+            Monitor m1{L"\\\\.\\DISPLAY1",L"\\\\?\\DISPLAY#MON1#1",L"Monitor 1"};
+            Monitor m2{L"\\\\.\\DISPLAY2",L"\\\\?\\DISPLAY#MON2#2",L"Monitor 2"};
+            Monitor m1Moved{L"\\\\.\\DISPLAY2",L"\\\\?\\DISPLAY#MON1#1",L"Monitor 1"};
+            Monitor dup{L"\\\\.\\DISPLAY1",L"\\\\?\\DISPLAY#MON1#1",L"Monitor 1"};
+            check(!wakeTopologySettled({m1,m2},{m1,m2},true,1) &&
+                  wakeTopologySettled({m1,m2},{m1,m2},true,2),
+                "Complete matching wake topology settles after two consistent samples");
+            check(!wakeTopologySettled({m1,m2},{m1Moved},true,2) &&
+                  !wakeTopologySettled({m1,m2},{m1Moved},true,4) &&
+                  wakeTopologySettled({m1,m2},{m1Moved},true,5),
+                "Unplugged/powered-off display settles after bounded patience instead of deadlocking");
+            check(!wakeTopologySettled({m1,m2},{m1,m2},false,4) &&
+                  wakeTopologySettled({m1,m2},{m1,m2},false,5),
+                "Incomplete/clone topology settles after bounded patience instead of freezing all screens");
+            check(!wakeTopologySettled({m1,m2},{m1,dup},true,10) &&
+                  !wakeTopologySettled({m1,m2},{},true,10),
+                "Invalid or duplicate snapshots never settle");
+
+            const Ramp neutralRef=buildKelvinRamp(6500);
+            const Ramp warmRef=buildKelvinRamp(3500);
+            Ramp subtleIcc=neutralRef;
+            subtleIcc.green[255]=63000;
+            subtleIcc.blue[255]=59000;
+            check(sameRamp(sanitizeOriginalRamp(neutralRef),neutralRef),
+                "Neutral baseline ramp is preserved");
+            check(sameRamp(sanitizeOriginalRamp(subtleIcc),subtleIcc),
+                "Subtle ICC calibration ramp is preserved");
+            check(sameRamp(sanitizeOriginalRamp(warmRef),neutralRef),
+                "Warm crash-leftover ramp is sanitized back to neutral D65");
+
+            DWORD writtenRaw=0;
+            const DdcRange cached255{0,255,true};
+            check(writeDdcValueWithFallback(false,0,0,cached255,50,
+                [&](DWORD raw){writtenRaw=raw;return true;},
+                [](DWORD){return false;}) && writtenRaw==128,
+                "Transient DDC read failure uses cached non-100 hardware range");
+            check(writeDdcValueWithFallback(true,10,210,cached255,50,
+                [&](DWORD raw){writtenRaw=raw;return true;},
+                [](DWORD){return false;}) && writtenRaw==110,
+                "Live DDC range takes priority over cached range");
+            check(writeDdcValueWithFallback(false,0,0,DdcRange{},42,
+                [&](DWORD raw){writtenRaw=raw;return true;},
+                [](DWORD){return false;}) && writtenRaw==42,
+                "Uncached unreadable monitor falls back to 0..100 raw percentage");
+
+            DdcValue restoreVal;
+            restoreVal.restoring=true; restoreVal.percent=60; restoreVal.pending=false;
+            DdcValue observedOk; observedOk.readable=true; observedOk.hasValue=true; observedOk.percent=61;
+            verifyDdcRestore(restoreVal,observedOk);
+            check(!restoreVal.failed && restoreVal.restoreVerified,
+                "Matching DDC restore readback marks restoreVerified");
+            restoreVal.restoreVerified=false;
+            DdcValue observedMismatch; observedMismatch.readable=true; observedMismatch.hasValue=true; observedMismatch.percent=100;
+            verifyDdcRestore(restoreVal,observedMismatch);
+            check(restoreVal.failed && !restoreVal.restoreVerified,
+                "Mismatching DDC restore readback flags failure and keeps restoreVerified false");
+
+            // Load of an already-normalized config.json must not rewrite the file on disk.
+            WIN32_FILE_ATTRIBUTE_DATA beforeLoad{},afterLoad{};
+            check(GetFileAttributesExW(cfg.c_str(),GetFileExInfoStandard,&beforeLoad),"Read config timestamp before load");
+            Sleep(25);
+            { Model reopened(root); check(reopened.load(),"Reload unchanged config"); }
+            check(GetFileAttributesExW(cfg.c_str(),GetFileExInfoStandard,&afterLoad) &&
+                  CompareFileTime(&beforeLoad.ftLastWriteTime,&afterLoad.ftLastWriteTime)==0,
+                "Model::load does not needlessly rewrite an unchanged config.json");
+        }
         fs::remove_all(root,ec);
         std::wcout<<L"All native regressions passed.\n";
         return 0;

@@ -26,6 +26,7 @@ struct DdcValue {
     bool pending = false;
     bool failed = false;
     bool restoring = false; // protect a saved wake target from premature reads
+    bool restoreVerified = false; // readback confirmed the wake target
     int percent = 50;
     DdcBackend backend = DdcBackend::None;
     std::uint64_t generation = 0;
@@ -46,6 +47,7 @@ struct DdcState {
     DdcValue brightness;
     DdcValue contrast;
 };
+struct DdcRange { DWORD minimum = 0, maximum = 100; bool valid = false; };
 inline bool validDdcReading(DWORD minimum,DWORD maximum,DWORD value) {
     return maximum>minimum && value>=minimum && value<=maximum;
 }
@@ -54,6 +56,9 @@ int ddcPercentage(DWORD minimum, DWORD maximum, DWORD value);
 using DdcWrite = std::function<bool(DWORD)>;
 bool writeDdcValue(bool readable,DWORD minimum,DWORD maximum,int percent,
                    const DdcWrite& highLevel,const DdcWrite& vcp);
+bool writeDdcValueWithFallback(bool readable,DWORD minimum,DWORD maximum,
+                               const DdcRange& cachedRange,int percent,
+                               const DdcWrite& highLevel,const DdcWrite& vcp);
 
 // Round-robin over coalesced device/feature jobs prevents a hot brightness
 // slider from starving contrast or a different display.

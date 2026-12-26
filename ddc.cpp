@@ -45,21 +45,31 @@ void verifyDdcRestore(DdcValue& current,const DdcValue& observed) {
     // A one-percentage-point difference can be hardware quantization.
     const int difference=current.percent-observed.percent;
     current.failed=difference>1 || difference< -1;
+    if(!current.failed) current.restoreVerified=true;
 }
-DWORD ddcRawValue(DWORD lo,DWORD hi,int percent) {
-    if (hi<=lo) return lo;
-    return lo+static_cast<DWORD>((std::uint64_t(hi-lo)*std::clamp(percent,0,100)+50)/100);
+DWORD ddcRawValue(DWORD minimum,DWORD maximum,int percent) {
+    if (maximum<=minimum) return minimum;
+    return minimum+static_cast<DWORD>((std::uint64_t(maximum-minimum)*std::clamp(percent,0,100)+50)/100);
 }
-int ddcPercentage(DWORD lo,DWORD hi,DWORD value) {
-    if (hi<=lo) return 0;
-    return static_cast<int>((std::uint64_t(std::clamp(value,lo,hi)-lo)*100+(hi-lo)/2)/(hi-lo));
+int ddcPercentage(DWORD minimum,DWORD maximum,DWORD value) {
+    if (maximum<=minimum) return 0;
+    return static_cast<int>((std::uint64_t(std::clamp(value,minimum,maximum)-minimum)*100+(maximum-minimum)/2)/(maximum-minimum));
 }
-bool writeDdcValue(bool readable,DWORD lo,DWORD hi,int percent,const DdcWrite& highLevel,const DdcWrite& vcp) {
+bool writeDdcValue(bool readable,DWORD minimum,DWORD maximum,int percent,const DdcWrite& highLevel,const DdcWrite& vcp) {
     // Upstream sends 0..100 directly when getters are unavailable. A failed
     // read must never prevent SetMonitorBrightness/SetMonitorContrast.
-    const DWORD value=readable?ddcRawValue(lo,hi,percent):static_cast<DWORD>(std::clamp(percent,0,100));
+    const DWORD value=readable?ddcRawValue(minimum,maximum,percent):static_cast<DWORD>(std::clamp(percent,0,100));
     if (highLevel && highLevel(value)) return true;
     return vcp && vcp(value);
+}
+bool writeDdcValueWithFallback(bool readable,DWORD minimum,DWORD maximum,
+                               const DdcRange& cachedRange,int percent,
+                               const DdcWrite& highLevel,const DdcWrite& vcp) {
+    if (readable && maximum>minimum)
+        return writeDdcValue(true,minimum,maximum,percent,highLevel,vcp);
+    if (cachedRange.valid && cachedRange.maximum>cachedRange.minimum)
+        return writeDdcValue(true,cachedRange.minimum,cachedRange.maximum,percent,highLevel,vcp);
+    return writeDdcValue(false,0,0,percent,highLevel,vcp);
 }
 namespace {
 struct Api {
@@ -129,13 +139,23 @@ Reading read(Api& api,HANDLE handle,int feature,bool forWrite=false) {
     }
     return r;
 }
-DdcValue observe(Api& api,Physical& physical,WmiBrightness& wmi,const std::wstring& device,int feature) {
+DdcValue observe(Api& api,Physical& physical,WmiBrightness& wmi,const std::wstring& device,int feature,DdcRange* knownRange=nullptr) {
     DdcValue value;
     const bool setter=(feature==0?api.setBrightness!=nullptr:api.setContrast!=nullptr) || api.setVcp;
     if (!physical.handles.empty() && setter) {
         value.supported=true; value.backend=DdcBackend::DdcCi;
         for (const auto& monitor:physical.handles) {
-            const auto reading=read(api,monitor.hPhysicalMonitor,feature);
+            auto reading=read(api,monitor.hPhysicalMonitor,feature);
+            if (!reading.supported) {
+                // Retry once after a brief I2C settle pause for waking monitors.
+                Sleep(80);
+                reading=read(api,monitor.hPhysicalMonitor,feature);
+            }
+            if (reading.supported && reading.hi>reading.lo && knownRange) {
+                knownRange->minimum=reading.lo;
+                knownRange->maximum=reading.hi;
+                knownRange->valid=true;
+            }
             if (reading.supported && validDdcReading(reading.lo,reading.hi,reading.value)) {
                 value.readable=true; value.hasValue=true;
                 value.percent=ddcPercentage(reading.lo,reading.hi,reading.value); break;
@@ -151,18 +171,32 @@ DdcValue observe(Api& api,Physical& physical,WmiBrightness& wmi,const std::wstri
     }
     return value;
 }
-bool writePhysical(Api& api,Physical& physical,int feature,int percent,bool force) {
+bool writePhysical(Api& api,Physical& physical,int feature,int percent,bool force,DdcRange& cachedRange) {
     if (physical.handles.empty()) return false;
     bool allSucceeded=true;
     for (const auto& monitor:physical.handles) {
-        const auto reading=read(api,monitor.hPhysicalMonitor,feature,true);
+        Reading reading{};
+        // Interactive drags with a known range skip the slow pre-write read.
+        // Restores always read when possible to refresh the hardware range.
+        if (force || !cachedRange.valid) {
+            reading=read(api,monitor.hPhysicalMonitor,feature,true);
+            if (reading.supported && reading.hi>reading.lo) {
+                cachedRange={reading.lo,reading.hi,true};
+            }
+        }
         // At boot a cached getter can already claim the desired percentage
         // while the actual panel is still using its power-on brightness.
         if (!force && reading.supported && validDdcReading(reading.lo,reading.hi,reading.value) && ddcPercentage(reading.lo,reading.hi,reading.value)==percent) continue;
         const auto setter=feature==0?api.setBrightness:api.setContrast;
-        const bool ok=writeDdcValue(reading.supported,reading.lo,reading.hi,percent,
-            [&](DWORD raw){return setter && setter(monitor.hPhysicalMonitor,raw);},
-            [&](DWORD raw){return api.setVcp && api.setVcp(monitor.hPhysicalMonitor,feature==0?0x10:0x12,raw);});
+        const unsigned maxAttempts=force?3u:2u;
+        bool ok=false;
+        for (unsigned attempt=0;attempt<maxAttempts;++attempt) {
+            if (attempt>0) Sleep(100);
+            ok=writeDdcValueWithFallback(reading.supported,reading.lo,reading.hi,cachedRange,percent,
+                [&](DWORD raw){return setter && setter(monitor.hPhysicalMonitor,raw);},
+                [&](DWORD raw){return api.setVcp && api.setVcp(monitor.hPhysicalMonitor,feature==0?0x10:0x12,raw);});
+            if (ok) break;
+        }
         allSucceeded=allSucceeded && ok;
     }
     return allSucceeded;
@@ -194,6 +228,7 @@ void DdcController::restore(const std::wstring& device,int brightness,int contra
         if (!saved) return; // Never send a UI placeholder to hardware.
         percent=std::clamp(percent,0,100);
         value.restoring=true;
+        value.restoreVerified=false;
         value.awaitingWriteReadback=false;value.differingReadback=-1;
         if (value.pending && value.percent==percent) return;
         value.percent=percent; value.hasValue=true; value.managed=true;
@@ -202,7 +237,6 @@ void DdcController::restore(const std::wstring& device,int brightness,int contra
     };
     restoreValue(state.brightness,0,brightness,savedBrightness);
     restoreValue(state.contrast,1,contrast,savedContrast);
-    jobs_[{device,-1}]={};
     wake_.notify_one();
 }
 void DdcController::finishRestore() {
@@ -253,6 +287,7 @@ bool DdcController::set(const std::wstring& device,DdcFeature feature,int percen
     percent=std::clamp(percent,0,100);
     if (value.managed && value.hasValue && value.percent==percent && !value.failed && !value.restoring) return true;
     value.restoring=false;
+    value.restoreVerified=false;
     value.awaitingWriteReadback=false;value.differingReadback=-1;
     value.percent=percent; value.hasValue=true; value.managed=true; value.pending=true; value.failed=false; ++value.generation;
     jobs_[{device,static_cast<int>(feature)}]={percent,value.generation,false,physicalId}; wake_.notify_one();
@@ -269,12 +304,15 @@ void DdcController::stop() {
 void DdcController::run() {
     std::optional<Api> apiStorage;
     std::optional<WmiBrightness> wmiStorage;
+    std::map<std::pair<std::wstring,int>,DdcRange> cachedRanges;
     std::uint64_t lastEpoch=0;
+    std::uint64_t lastDdcTickMs=0;
     std::pair<std::wstring,int> previous;
     bool first=true;
     for (;;) {
         std::pair<std::wstring,int> key; Job job;
         std::uint64_t epoch=0;
+        bool knownWmi=false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             const auto ready=[&]{return stopping_ || !jobs_.empty();};
@@ -287,25 +325,53 @@ void DdcController::run() {
                 }
             } else wake_.wait(lock,ready);
             if (stopping_) return;
-            const auto next=nextMonitorJob(jobs_,previous,first);
+            // During wake restore, prioritize write jobs over read jobs so
+            // waking panels receive their saved brightness/contrast first.
+            auto next=nextMonitorJob(jobs_,previous,first);
+            if (restoreWindow_ && next->first.second==-1) {
+                auto writeIt=std::find_if(jobs_.begin(),jobs_.end(),
+                    [](const auto& item){return item.first.second>=0;});
+                if (writeIt!=jobs_.end()) next=writeIt;
+            }
             key=next->first; job=next->second; jobs_.erase(next);
             epoch=topologyEpoch_;
             if(key.second==-1) readingDevice_=key.first;
+            if(key.second==0) {
+                const auto st=states_.find(key.first);
+                knownWmi=st!=states_.end() && st->second.brightness.backend==DdcBackend::WindowsWmi;
+            }
             previous=key; first=false;
         }
+        bool usedDdcBus=false;
         {
+        // Enforce a 75 ms spacing between consecutive DDC/CI transactions
+        // without sleeping needlessly after WMI writes or the last job.
+        if (!knownWmi && lastDdcTickMs!=0) {
+            const auto now=GetTickCount64();
+            if (now>=lastDdcTickMs && now-lastDdcTickMs<75) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait_for(lock,std::chrono::milliseconds(75-(now-lastDdcTickMs)),[&]{return stopping_;});
+                if (stopping_) return;
+            }
+        }
         std::unique_lock<std::mutex> physicalLock(physicalDdcMutex());
         { std::lock_guard<std::mutex> lock(mutex_);
           if(stopping_) return;
           if(epoch!=topologyEpoch_) continue; }
         if(!apiStorage) apiStorage.emplace();
         if(!wmiStorage) wmiStorage.emplace();
-        if(lastEpoch!=epoch) { wmiStorage->clearCache(); lastEpoch=epoch; }
+        if(lastEpoch!=epoch) {
+            wmiStorage->clearCache();
+            cachedRanges.clear();
+            lastEpoch=epoch;
+        }
         auto& api=*apiStorage;
         auto& wmi=*wmiStorage;
-        Physical monitor(api,key.first);
         if (key.second==-1) {
-            const DdcValue brightness=observe(api,monitor,wmi,key.first,0), contrast=observe(api,monitor,wmi,key.first,1);
+            Physical monitor(api,key.first);
+            usedDdcBus=!monitor.handles.empty();
+            const DdcValue brightness=observe(api,monitor,wmi,key.first,0,&cachedRanges[{key.first,0}]),
+                           contrast=observe(api,monitor,wmi,key.first,1,&cachedRanges[{key.first,1}]);
             std::lock_guard<std::mutex> lock(mutex_);
             // A display sleep/re-enumeration may have reassigned this GDI
             // output while the slow DDC read was in progress.
@@ -321,8 +387,9 @@ void DdcController::run() {
                 // panel's defaults. Release protection only on matching read,
                 // a successful restore, or an explicit new user adjustment.
                 if(!restoreWindow_ && value.restoring && !value.pending &&
-                   observed.readable && observed.hasValue && observed.percent==value.percent) {
+                   observed.readable && observed.hasValue && std::abs(observed.percent-value.percent)<=1) {
                     value.restoring=false;
+                    value.restoreVerified=true;
                     value.failed=false;
                 }
                 const bool protect=value.pending || now<value.protectUntilTickMs;
@@ -334,7 +401,7 @@ void DdcController::run() {
             const auto changed=[](const DdcValue& a,const DdcValue& b){
                 return a.supported!=b.supported || a.readable!=b.readable ||
                     a.hasValue!=b.hasValue || a.managed!=b.managed || a.failed!=b.failed ||
-                    a.percent!=b.percent || a.backend!=b.backend;
+                    a.percent!=b.percent || a.backend!=b.backend || a.restoreVerified!=b.restoreVerified;
             };
             if (window_ && !stopping_ && (wasLoading ||
                 changed(beforeBrightness,state.brightness) || changed(beforeContrast,state.contrast)))
@@ -358,13 +425,24 @@ void DdcController::run() {
                 correctTarget=matchPhysicalTarget(snapshot,key.first,job.physicalId)!=nullptr;
             }
             bool usedWmi=false;
-            bool ok=correctTarget && writePhysical(api,monitor,key.second,job.percent,job.restoring);
-            // Upstream also attempts WMI after DDC/CI. Match that behavior for
-            // the selected WMI instance, including drivers that return success
-            // from SetMonitorBrightness without changing an internal panel.
-            if (correctTarget && key.second==0) {
+            bool ok=false;
+            // Fast-path known WMI panels without wasting 4 failing DDC/CI calls.
+            if (correctTarget && key.second==0 && knownWmi) {
                 const auto panel=wmi.find(key.first);
-                if (panel && ((!job.restoring && panel.readable && panel.percent==job.percent) || wmi.set(panel,job.percent))) { ok=true; usedWmi=true; }
+                if (panel && ((!job.restoring && panel.readable && panel.percent==job.percent) || wmi.set(panel,job.percent))) {
+                    ok=true; usedWmi=true;
+                }
+            }
+            if (!ok && correctTarget) {
+                Physical monitor(api,key.first);
+                usedDdcBus=!monitor.handles.empty();
+                ok=writePhysical(api,monitor,key.second,job.percent,job.restoring,cachedRanges[{key.first,key.second}]);
+                // Also attempt WMI after DDC/CI for drivers that report success
+                // from SetMonitorBrightness without changing an internal panel.
+                if (key.second==0 && !knownWmi) {
+                    const auto panel=wmi.find(key.first);
+                    if (panel && ((!job.restoring && panel.readable && panel.percent==job.percent) || wmi.set(panel,job.percent))) { ok=true; usedWmi=true; }
+                }
             }
             std::lock_guard<std::mutex> lock(mutex_);
             if (epoch!=topologyEpoch_ || stopping_) continue;
@@ -387,10 +465,7 @@ void DdcController::run() {
             }
         }
         } // Destroy physical monitor handles before releasing DDC lock.
-        // Bound DDC/CI traffic; pointer events overwrite pending writes.
-        { std::unique_lock<std::mutex> lock(mutex_);
-          wake_.wait_for(lock,std::chrono::milliseconds(75),[&]{return stopping_;});
-          if (stopping_) return; }
+        if (usedDdcBus) lastDdcTickMs=GetTickCount64();
     }
 }
 }

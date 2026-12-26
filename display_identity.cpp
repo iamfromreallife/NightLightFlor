@@ -25,15 +25,20 @@ bool samePhysicalMonitor(const Monitor& first,const Monitor& second) {
     return first.physicalId.empty() && second.physicalId.empty() &&
         first.device==second.device && first.windowsName==second.windowsName;
 }
-bool wakeTopologyIsUsable(const std::vector<Monitor>& previous,
-                          const std::vector<Monitor>& detected) {
-    if (detected.empty() || detected.size()<previous.size()) return false;
+bool topologySnapshotValid(const std::vector<Monitor>& detected) {
+    if (detected.empty()) return false;
     std::set<std::wstring> sources,physical;
     for (const auto& monitor:detected) {
         if (monitor.device.empty() ||
             !sources.insert(normalizedDisplayId(monitor.device)).second ||
             !physical.insert(monitorProfileKey(monitor)).second) return false;
     }
+    return true;
+}
+bool wakeTopologyIsUsable(const std::vector<Monitor>& previous,
+                          const std::vector<Monitor>& detected) {
+    if (detected.empty() || detected.size()<previous.size()) return false;
+    if (!topologySnapshotValid(detected)) return false;
     // A transient one-monitor or partially resolved enumeration must not
     // inherit another screen's name, temperature, brightness or contrast.
     for (const auto& old:previous)
@@ -42,6 +47,18 @@ bool wakeTopologyIsUsable(const std::vector<Monitor>& previous,
                              return samePhysicalMonitor(old,fresh);
                          })) return false;
     return true;
+}
+bool wakeTopologySettled(const std::vector<Monitor>& previous,
+                         const std::vector<Monitor>& detected,
+                         bool complete,
+                         unsigned consistentSamples) {
+    if (!topologySnapshotValid(detected)) return false;
+    if (complete && wakeTopologyIsUsable(previous,detected))
+        return consistentSamples>=2;
+    // If a display was genuinely unplugged, powered off over DisplayPort, or
+    // switched to Duplicate/Clone mode, accept the unchanging topology after
+    // a bounded patience window instead of freezing recovery forever.
+    return consistentSamples>=5;
 }
 const DisplayTarget* matchPhysicalTarget(const DisplayTargetSnapshot& snapshot,
                                          const std::wstring& device,
